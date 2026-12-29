@@ -2,7 +2,7 @@
 
 ENGINE=epoll tests the epoll engine; without it the server must be on io_uring. PORT moves both ports.
 """
-import io, os, select, signal, socket, ssl, subprocess, sys, tempfile, time, unittest
+import io, os, resource, select, signal, socket, ssl, subprocess, sys, tempfile, time, unittest
 
 BIN = os.path.abspath(sys.argv.pop(1))
 PORT = int(os.environ.get("PORT", 18190))
@@ -192,6 +192,23 @@ class Tls(Plain):
         s = ctx.wrap_socket(super().connect())
         self.addCleanup(s.close)
         return s
+
+
+class Scarce(unittest.TestCase):
+    def test_service_returns_after_running_out_of_descriptors(self):
+        port = PORT + 2
+        few = subprocess.Popen([BIN], env={**os.environ, "PORT": str(port), "TLS_PORT": "0"},
+                               preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_NOFILE, (40, 40)))
+        self.addCleanup(few.wait)
+        self.addCleanup(few.terminate)
+        time.sleep(0.5)
+        crowd = [socket.create_connection(("127.0.0.1", port), timeout=5) for _ in range(80)]
+        time.sleep(0.3)
+        for s in crowd[:60]:
+            s.close()
+        for s in crowd[60:]:
+            self.assertTrue(talk(s, post(b"at last"), 1) == [(200, b"at last")])
+            s.close()
 
 
 if __name__ == "__main__":
