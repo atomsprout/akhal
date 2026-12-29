@@ -229,8 +229,12 @@ pub fn Ctx.send_document<S>(mut c: Ctx<S>, status: u16, move d: Document) {
     if small(d) { c.document = move d }
 }
 
+/// The most room kept for values larger than the last one.
+priv const STEADY_ROOM: u64 = 64 * 1024
+
 /// Writes `value` straight into `out`. The encoder reports how much room it needed, so a value
-/// that does not fit in `room` is encoded a second time, and `room` follows the last size.
+/// that does not fit in `room` is encoded a second time. `room` grows at once and shrinks slowly, so
+/// that sizes which take turns fit the first time.
 priv fn push_json<T: std.Json>(mut out: std.bytes.Bytes, value: T, mut room: u64) {
     let from: u64 = out.len()
     loop (size: u64 = room) {
@@ -239,9 +243,16 @@ priv fn push_json<T: std.Json>(mut out: std.bytes.Bytes, value: T, mut room: u64
         out.resize(from + size, 0)
         let need: u64 = 0
         std.Json.to_json(value, mut out.slice_mut(from, from + size), mut need)
-        if need <= size { out.truncate(from + need); room = std.num.max(need + need / 4, 512); break }
+        if need <= size { out.truncate(from + need); room = next_room(room, need); break }
         continue(need)
     }
+}
+
+/// Room for the value after one of `need` bytes. All of it is zeroed for every value, so one large
+/// value must not make the small ones after it slow: above `STEADY_ROOM` it follows the last size.
+priv fn next_room(room: u64, need: u64) -> u64 {
+    let kept: u64 = std.num.min(room - room / 64, STEADY_ROOM)
+    std.num.max(std.num.max(need + need / 4, kept), 512)
 }
 
 /// Answers with `body` of media type `kind`. A `kind` that is no valid header value is dropped.

@@ -256,3 +256,38 @@ priv fn raw_exchange(mut c: Ctx<Log>, wire: str) -> std.bytes.Bytes needs { Nati
     let _ = c.exchange(wire)
     c.out.clone()
 }
+
+test "room for JSON remembers larger values, but not very large ones" {
+    // Sizes that take turns fit from the second round on.
+    let room: u64 = 512
+    let short: u64 = 0
+    for round in 0..50 {
+        for need in [203u64, 887, 1696, 4185, 8381] {
+            if round > 0 && need > room { short += 1 }
+            room = next_room(room, need)
+        }
+    }
+    assert short == 0
+    for _i in 0..1000 { room = next_room(room, 100) }
+    assert room == 512
+    room = next_room(room, 10_000_000)
+    assert room == 12_500_000
+    assert next_room(room, 100) == 64 * 1024
+}
+
+priv fn rows(mut c: Ctx<u64>) {
+    let n: u64 = (c.query_i64("n") ?? 0).to_u64()
+    c.send(200, Vec.filled(n, 7u64))
+}
+
+test "values of any size after any other are complete JSON" {
+    provide { Native } {
+        let r: Routes<u64> = routes()
+        r.get("/rows", rows)
+        let c: Ctx<u64> = build(0u64, r)?
+        for n in [0u64, 1, 300, 1, 40_000, 2, 300, 40_001, 0] {
+            let want: str = std.json.encode<Vec<u64>>(Vec.filled(n, 7u64))
+            assert body_of(c.exchange(get("/rows?n=$n"))) == want
+        }
+    }
+}
