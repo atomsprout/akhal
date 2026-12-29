@@ -6,6 +6,9 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+// Blood builds a downloaded package's C without inline assembly. liburing.h reaches this header,
+// whose only use of it is a faster byte swap; without it <linux/swab.h> has the same in C.
+#define _ASM_X86_SWAB_H
 #include <liburing.h>
 #include <poll.h>
 #include <stdbool.h>
