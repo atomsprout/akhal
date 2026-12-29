@@ -44,6 +44,8 @@ pub struct Ctx<S> {
     priv packed: std.bytes.Bytes,
     /// Room for a JSON body like the last one.
     priv json_room: u64,
+    /// The buffers of the last document, for the next one.
+    priv document: Document,
     /// What `after` asked for.
     priv then: Option<fn(mut Ctx<S>)>,
     priv wait_ms: u64,
@@ -132,6 +134,14 @@ pub fn Ctx.body<S>(c: Ctx<S>) -> [u8] from { c } {
 /// The body decoded as JSON.
 pub fn Ctx.json<S, T: std.Json>(c: Ctx<S>) -> T fails { std.json.Bad } { std.json.decode_bytes<T>(c.body())? }
 
+/// The body as a JSON document of any shape. Give it back with `send_document` and the next request
+/// uses its memory again.
+pub fn Ctx.document<S>(mut c: Ctx<S>) -> Document fails { std.json.Bad } {
+    let d: Document = std.mem.replace(mut c.document, Document.new())
+    d.parse(c.body())?
+    d
+}
+
 /// An integer of at most 18 digits with an optional sign, and nothing else.
 @overflow(wrap)
 pub fn parse_i64(b: [u8]) -> Option<i64> {
@@ -210,6 +220,13 @@ pub fn Ctx.number<S>(mut c: Ctx<S>, status: u16, value: i64) {
 pub fn Ctx.send<S, T: std.Json>(mut c: Ctx<S>, status: u16, value: T) {
     c.bytes(status, "application/json", "")
     push_json(mut c.out_body, value, mut c.json_room)
+}
+
+/// Answers with a JSON document.
+pub fn Ctx.send_document<S>(mut c: Ctx<S>, status: u16, move d: Document) {
+    c.bytes(status, "application/json", "")
+    d.write(mut c.out_body)
+    if small(d) { c.document = move d }
 }
 
 /// Writes `value` straight into `out`. The encoder reports how much room it needed, so a value

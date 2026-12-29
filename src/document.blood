@@ -1,0 +1,561 @@
+/// A JSON document whose shape the application does not know: read it, change it, send it back.
+///
+/// Every value has a number. The root is 0, and a container comes before what it holds, so a loop
+/// over `0..d.count()` visits the whole document without recursion. The values, their text and the
+/// lists of what each container holds are three flat buffers that a worker uses again for the next
+/// request, where a tree would allocate every value. Keys and strings are decoded copies: the
+/// document keeps nothing of the text it was read from.
+namespace akhal
+
+priv const TEXT: u64 = 1
+/// Text with a character that JSON must escape.
+priv const ESCAPED: u64 = 2
+priv const WHOLE: u64 = 3
+priv const FLOAT: u64 = 4
+priv const TRUE: u64 = 5
+priv const FALSE: u64 = 6
+priv const NULL: u64 = 7
+priv const ARRAY: u64 = 8
+priv const OBJECT: u64 = 9
+/// Set on the text of an object's key.
+priv const KEY: u64 = 0x80
+
+/// The deepest nesting a document may have.
+pub const MAX_NESTING: u64 = 512
+
+/// Zeros after the text: they end every scan, and wide loads may read them.
+priv const PAD: u64 = 64
+
+/// `head` is a tag, perhaps with `KEY`, and from bit 8 a length: of the text in bytes, or of the container in entries.
+/// `load` is where the text or the entries start, the integer, or the bits of the double.
+@derive(Copy)
+priv struct Slot { head: u64, load: u64 }
+
+pub struct Document {
+    priv slots: Vec<Slot>,
+    /// The slots of each container's entries, side by side. An object's entry is its key, and the
+    /// value is the slot after it.
+    priv entries: Vec<u32>,
+    /// Entries of the containers that are still being read.
+    priv open: Vec<u32>,
+    priv text: std.bytes.Bytes,
+    priv text_end: u64,
+    /// Bytes of text in `ESCAPED` slots.
+    priv escaped: u64,
+    /// The text being read, and later the text being written.
+    priv input: std.bytes.Bytes,
+    priv output: std.bytes.Bytes,
+}
+
+@derive(Copy, Eq, Show)
+pub enum Kind { Null, Bool, Number, Text, Array, Object, Key }
+
+pub fn Document.new() -> Document {
+    Document {
+        slots: [], entries: [], open: [], text: std.bytes.Bytes.new(), text_end: 0, escaped: 0,
+        input: std.bytes.Bytes.new(), output: std.bytes.Bytes.new(),
+    }
+}
+
+// ---- reading JSON
+
+/// Replaces the document with the one in `json`. Integers that fit an `i64` stay exact; every other
+/// number becomes the nearest `f64`. After a failure the document is `null`.
+pub fn Document.parse(mut d: Document, json: [u8]) fails { std.json.Bad } {
+    if d.read(json) { return }
+    d.clear()
+    d.add(NULL, 0)
+    // Too rare to keep track of while reading: the standard library says what is wrong and where.
+    let _: std.json.Value = std.json.decode_bytes<std.json.Value>(json)?
+    fail std.json.Bad { at: 0, expected: "a document within Akhal's limits", found: .Other }
+}
+
+priv fn Document.clear(mut d: Document) {
+    d.slots.clear()
+    d.entries.clear()
+    d.open.clear()
+    d.text_end = 0
+    d.escaped = 0
+}
+
+@overflow(wrap)
+priv fn Document.read(mut d: Document, json: [u8]) -> bool {
+    d.clear()
+    let n: u64 = json.len
+    if n > 0x7fff_ffff || !std.bytes.is_valid_utf8(json) { return false }
+    // Decoded text is never longer than it was in the JSON.
+    if d.text.len() < n + PAD { d.text.resize(n + PAD, 0) }
+    let input: std.bytes.Bytes = std.mem.replace(mut d.input, std.bytes.Bytes.new())
+    input.clear()
+    input.push_bytes(json)
+    input.resize(n + PAD, 0)
+    let t: [u8] = input.view_of()
+    let end: u64 = d.value(t, blank(t, 0), 0)
+    let good: bool = end != 0 && blank(t, end) == n
+    d.input = move input
+    good
+}
+
+@inline(always)
+priv fn Document.add(mut d: Document, head: u64, load: u64) { d.slots.push(Slot { head, load }) }
+
+/// The first position from `from` on that is not white space.
+@inline(always) @overflow(wrap)
+priv fn blank(t: [u8], from: u64) -> u64 {
+    let i: u64 = from
+    while t[i] <= ' ' && (t[i] == ' ' || t[i] == '\n' || t[i] == '\r' || t[i] == '\t') { i += 1 }
+    i
+}
+
+/// Reads the value at `i`. Returns the position after it, or 0 if there is none, as do the
+/// functions below.
+@overflow(wrap)
+priv fn Document.value(mut d: Document, t: [u8], i: u64, depth: u64) -> u64 {
+    let c: u8 = t[i]
+    if c == '"' { return d.string(t, i + 1, 0) }
+    if c == '{' || c == '[' { return d.container(t, i + 1, depth, c == '{') }
+    if c == '-' || (c >= '0' && c <= '9') { return d.number(t, i) }
+    let word: u32 = std.bytes.load_u32_le(t, i)
+    if word == 0x6575_7274 { d.add(TRUE, 0); return i + 4 }
+    if word == 0x6c6c_756e { d.add(NULL, 0); return i + 4 }
+    if word == 0x736c_6166 && t[i + 4] == 'e' { d.add(FALSE, 0); return i + 5 }
+    0
+}
+
+@overflow(wrap)
+priv fn Document.container(mut d: Document, t: [u8], from: u64, depth: u64, keyed: bool) -> u64 {
+    if depth == MAX_NESTING { return 0 }
+    let me: u64 = d.slots.len()
+    d.add(NULL, 0)
+    let first: u64 = d.open.len()
+    let close: u8 = if keyed { '}' } else { ']' }
+    let i: u64 = blank(t, from)
+    if t[i] == close {
+        i += 1
+    } else {
+        while true {
+            d.open.push(d.slots.len().to_u32())
+            if keyed {
+                if t[i] != '"' { return 0 }
+                i = d.string(t, i + 1, KEY)
+                if i == 0 { return 0 }
+                i = blank(t, i)
+                if t[i] != ':' { return 0 }
+                i = blank(t, i + 1)
+            }
+            i = d.value(t, i, depth + 1)
+            if i == 0 { return 0 }
+            i = blank(t, i)
+            let c: u8 = t[i]
+            i += 1
+            if c == close { break }
+            if c != ',' { return 0 }
+            i = blank(t, i)
+        }
+    }
+    let count: u64 = d.open.len() - first
+    d.slots[me] = Slot { head: (if keyed { OBJECT } else { ARRAY }) | (count << 8), load: d.entries.len() }
+    for x in 0..count { d.entries.push(d.open[first + x]) }
+    d.open.truncate(first)
+    i
+}
+
+@inline(always)
+priv fn store_block(mut out: [u8], v: simd<u8, 32>) { std.simd.u8x32.store(v, mut out, 0) }
+
+/// Decodes the string whose first character is at `from`.
+@overflow(wrap)
+priv fn Document.string(mut d: Document, t: [u8], from: u64, key: u64) -> u64 {
+    let quote: simd<u8, 32> = std.simd.u8x32.splat('"')
+    let slash: simd<u8, 32> = std.simd.u8x32.splat('\\')
+    let space: simd<u8, 32> = std.simd.u8x32.splat(' ')
+    let start: u64 = d.text_end
+    let i: u64 = from
+    let o: u64 = start
+    let tag: u64 = TEXT
+    while true {
+        let v: simd<u8, 32> = std.simd.u8x32.load(t, i)
+        store_block(mut d.text.slice_mut(o, o + 32), v)
+        let stop: u32 = ((v == quote) | (v == slash) | (v < space)).bitmask()
+        if stop == 0 { i += 32; o += 32; continue }
+        let plain: u64 = stop.trailing_zeros().to_u64()
+        i += plain
+        o += plain
+        if t[i] == '"' { break }
+        if t[i] != '\\' { return 0 }
+        let e: u8 = t[i + 1]
+        i += 2
+        if e == 'u' {
+            let x: u32 = hex4(t, i)
+            i += 4
+            if x > 0xffff || (x >= 0xdc00 && x < 0xe000) { return 0 }
+            if x >= 0xd800 && x < 0xdc00 {
+                // Half a character: the other half must follow.
+                if t[i] != '\\' || t[i + 1] != 'u' { return 0 }
+                let y: u32 = hex4(t, i + 2)
+                if y < 0xdc00 || y > 0xdfff { return 0 }
+                i += 6
+                x = 0x1_0000 + ((x - 0xd800) << 10) + (y - 0xdc00)
+            }
+            if x < 0x20 || x == 0x22 || x == 0x5c { tag = ESCAPED }
+            o = put_utf8(mut d.text.slice_mut(o, o + 4), x) + o
+        } else {
+            let c: u8 = match e {
+                '"' | '\\' | '/' => e, 'n' => '\n', 't' => '\t', 'r' => '\r', 'b' => 8, 'f' => 12, _ => return 0,
+            }
+            if e != '/' { tag = ESCAPED }
+            d.text.set(o, c)
+            o += 1
+        }
+    }
+    if tag == ESCAPED { d.escaped += o - start }
+    d.add(tag | key | ((o - start) << 8), start)
+    d.text_end = o
+    i + 1
+}
+
+/// Four hexadecimal digits, or more than 0xffff if they are not.
+@overflow(wrap)
+priv fn hex4(t: [u8], at: u64) -> u32 {
+    let v: u32 = 0
+    for x in at..at + 4 {
+        let .Some(h) = hex(t[x]) else { return 0x1_0000 }
+        v = v * 16 + h.to_u32()
+    }
+    v
+}
+
+/// Writes the character `x` and returns its length.
+@overflow(wrap)
+priv fn put_utf8(mut out: [u8], x: u32) -> u64 {
+    if x < 0x80 { out[0] = x.to_u8(); return 1 }
+    let n: u64 = if x < 0x800 { 2 } else if x < 0x1_0000 { 3 } else { 4 }
+    let rest: u32 = x
+    for k in 1..n {
+        out[n - k] = (0x80 | (rest & 0x3f)).to_u8()
+        rest = rest >> 6
+    }
+    out[0] = ((0xf00u32 >> n.to_u32()) & 0xff | rest).to_u8()
+    n
+}
+
+/// How many of the eight characters in `x` are digits before the first that is not.
+@inline(always) @overflow(wrap)
+priv fn digits_in(x: u64) -> u64 {
+    let v: u64 = x ^ 0x3030_3030_3030_3030
+    let other: u64 = ((v & 0x7f7f_7f7f_7f7f_7f7f) + 0x7676_7676_7676_7676 | v) & 0x8080_8080_8080_8080
+    if other == 0 { 8 } else { other.trailing_zeros() >> 3 }
+}
+
+/// The number that the first `n` characters of `x` spell, `n` from 1 to 8.
+@inline(always) @overflow(wrap)
+priv fn number_in(x: u64, n: u64) -> u64 {
+    let v: u64 = (x ^ 0x3030_3030_3030_3030) << (64 - n * 8)
+    v = (v * 10 + (v >> 8)) & 0x00ff_00ff_00ff_00ff
+    v = (v * 100 + (v >> 16)) & 0x0000_ffff_0000_ffff
+    (v * 10_000 + (v >> 32)) & 0xffff_ffff
+}
+
+priv const POWERS: [u64; 9] = [1, 10, 100, 1000, 10_000, 100_000, 1_000_000, 10_000_000, 100_000_000]
+
+/// The powers of ten that a double holds exactly.
+priv const EXACT: [f64; 23] = [
+    1.0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11,
+    1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22,
+]
+
+/// Appends the digits at `i` to `m`, and moves `i` past them. `m` means nothing after 19 digits.
+@inline(always) @overflow(wrap)
+priv fn take_digits(t: [u8], mut i: u64, mut m: u64) {
+    while true {
+        let x: u64 = std.bytes.load_u64_le(t, i)
+        let k: u64 = digits_in(x)
+        if k > 0 { m = m * POWERS[k] + number_in(x, k) }
+        i += k
+        if k < 8 { return }
+    }
+}
+
+@overflow(wrap)
+priv fn Document.number(mut d: Document, t: [u8], from: u64) -> u64 {
+    let neg: bool = t[from] == '-'
+    let i: u64 = if neg { from + 1 } else { from }
+    let first: u64 = i
+    let m: u64 = 0
+    take_digits(t, mut i, mut m)
+    let digits: u64 = i - first
+    if digits == 0 || (digits > 1 && t[first] == '0') { return 0 }
+    let point: bool = t[i] == '.'
+    if !point && t[i] | 0x20 != 'e' && digits <= 19 && m <= 0x7fff_ffff_ffff_ffff + (if neg { 1u64 } else { 0 }) {
+        d.add(WHOLE, if neg { 0u64 - m } else { m })
+        return i
+    }
+    let exp: i64 = 0
+    if point {
+        i += 1
+        let s: u64 = i
+        take_digits(t, mut i, mut m)
+        if i == s { return 0 }
+        digits += i - s
+        exp = 0i64 - (i - s).to_i64()
+    }
+    if t[i] | 0x20 == 'e' {
+        i += 1
+        let down: bool = t[i] == '-'
+        if down || t[i] == '+' { i += 1 }
+        let s: u64 = i
+        let e: i64 = 0
+        while t[i] >= '0' && t[i] <= '9' {
+            if e < 100_000 { e = e * 10 + (t[i] - '0').to_i64() }
+            i += 1
+        }
+        if i == s { return 0 }
+        exp += if down { 0i64 - e } else { e }
+    }
+    // Both the digits and the power of ten are exact doubles, so one operation rounds correctly.
+    if digits <= 15 && exp >= -22 && exp <= 22 {
+        let x: f64 = m.to_f64()
+        x = if exp < 0 { x / EXACT[(0i64 - exp).to_u64()] } else { x * EXACT[exp.to_u64()] }
+        d.add(FLOAT, x.to_bits() | (if neg { 1u64 << 63 } else { 0 }))
+        return i
+    }
+    let x: f64 = std.num.parse_f64_bytes(t[from..i]) catch { _ => return 0 }
+    // JSON has no way to write infinity back.
+    if !finite(x) { return 0 }
+    d.add(FLOAT, x.to_bits())
+    i
+}
+
+priv fn finite(x: f64) -> bool { (x.to_bits() >> 52) & 0x7ff != 0x7ff }
+
+// ---- looking at it
+
+/// How many values and keys the document has. They are numbered from 0, the root.
+pub fn Document.count(d: Document) -> u64 { d.slots.len() }
+
+pub fn Document.kind(d: Document, x: u64) -> Kind {
+    let tag: u64 = d.slots[x].head & 0xff
+    if tag & KEY != 0 { .Key } else if tag <= ESCAPED { .Text } else if tag <= FLOAT { .Number }
+    else if tag <= FALSE { .Bool } else if tag == NULL { .Null } else if tag == ARRAY { .Array } else { .Object }
+}
+
+/// How many entries the array or object `x` has; 0 for anything else.
+@inline
+pub fn Document.len(d: Document, x: u64) -> u64 {
+    let head: u64 = d.slots[x].head
+    if head & 0xff == ARRAY || head & 0xff == OBJECT { head >> 8 } else { 0 }
+}
+
+/// Entry `i` of the array or object `x`. Traps when there is none.
+pub fn Document.at(d: Document, x: u64, i: u64) -> u64 {
+    assert i < d.len(x)
+    let slot: Slot = d.slots[x]
+    let entry: u64 = d.entries[slot.load + i].to_u64()
+    if slot.head & 0xff == OBJECT { entry + 1 } else { entry }
+}
+
+/// The key of entry `i` of the object `x`. Traps when there is none.
+pub fn Document.key(d: Document, x: u64, i: u64) -> str {
+    assert d.kind(x) is .Object && i < d.len(x)
+    std.text.from_utf8_lossy(d.text_of(d.slots[d.entries[d.slots[x].load + i].to_u64()]))
+}
+
+/// The value of the first `key` in the object `x`.
+pub fn Document.get(d: Document, x: u64, key: str) -> Option<u64> {
+    if !(d.kind(x) is .Object) { return .None }
+    let from: u64 = d.slots[x].load
+    for i in from..from + d.len(x) {
+        let k: u64 = d.entries[i].to_u64()
+        if d.text_of(d.slots[k]).eq(key) { return .Some(k + 1) }
+    }
+    .None
+}
+
+priv fn Document.text_of(d: Document, s: Slot) -> [u8] from { d } { d.text.view_range(s.load, s.load + (s.head >> 8)) }
+
+/// The text `x`, a string or a key.
+pub fn Document.as_str(d: Document, x: u64) -> Option<str> {
+    if d.kind(x) is .Text | .Key { .Some(std.text.from_utf8_lossy(d.text_of(d.slots[x]))) } else { .None }
+}
+
+pub fn Document.as_bool(d: Document, x: u64) -> Option<bool> {
+    let tag: u64 = d.slots[x].head & 0xff
+    if tag == TRUE || tag == FALSE { .Some(tag == TRUE) } else { .None }
+}
+
+/// The number `x` if it was written as an integer and fits.
+pub fn Document.as_i64(d: Document, x: u64) -> Option<i64> {
+    if d.slots[x].head & 0xff == WHOLE { .Some(d.slots[x].load.to_i64()) } else { .None }
+}
+
+pub fn Document.as_f64(d: Document, x: u64) -> Option<f64> {
+    let slot: Slot = d.slots[x]
+    if slot.head & 0xff == WHOLE { return .Some(slot.load.to_i64().to_f64()) }
+    if slot.head & 0xff == FLOAT { .Some(std.f64.from_bits(slot.load)) } else { .None }
+}
+
+// ---- changing it
+
+/// Puts entries `[from, to)` of the array or object `x` in the opposite order.
+@overflow(wrap)
+pub fn Document.reverse(mut d: Document, x: u64, from: u64, to: u64) {
+    assert from <= to && to <= d.len(x)
+    let a: u64 = d.slots[x].load + from
+    let b: u64 = d.slots[x].load + to
+    while a + 1 < b {
+        b -= 1
+        let e: u32 = d.entries[a]
+        d.entries[a] = d.entries[b]
+        d.entries[b] = e
+        a += 1
+    }
+}
+
+/// Exchanges entries `i` and `j` of the array or object `x`.
+pub fn Document.swap(mut d: Document, x: u64, i: u64, j: u64) {
+    assert i < d.len(x) && j < d.len(x)
+    let from: u64 = d.slots[x].load
+    let e: u32 = d.entries[from + i]
+    d.entries[from + i] = d.entries[from + j]
+    d.entries[from + j] = e
+}
+
+/// The functions below put another value in the place of `x`. Values inside the old one keep their
+/// numbers but are no longer part of the document. A key cannot be changed: they trap.
+pub fn Document.set_null(mut d: Document, x: u64) { d.put(x, NULL, 0) }
+
+pub fn Document.set_bool(mut d: Document, x: u64, v: bool) { d.put(x, if v { TRUE } else { FALSE }, 0) }
+
+pub fn Document.set_i64(mut d: Document, x: u64, v: i64) { d.put(x, WHOLE, v.to_u64()) }
+
+/// Infinity and NaN, which JSON does not have, become `null`.
+pub fn Document.set_f64(mut d: Document, x: u64, v: f64) {
+    if finite(v) { d.put(x, FLOAT, v.to_bits()) } else { d.put(x, NULL, 0) }
+}
+
+@overflow(wrap)
+pub fn Document.set_str(mut d: Document, x: u64, v: str) {
+    let b: [u8] = v
+    let start: u64 = d.text_end
+    let tag: u64 = TEXT
+    for c in b { if c < ' ' || c == '"' || c == '\\' { tag = ESCAPED; break } }
+    d.put(x, tag | (b.len << 8), start)
+    if d.text.len() < start + b.len + PAD { d.text.resize(start + b.len + PAD, 0) }
+    for i in 0..b.len { d.text.set(start + i, b[i]) }
+    d.text_end = start + b.len
+    if tag == ESCAPED { d.escaped += b.len }
+}
+
+priv fn Document.put(mut d: Document, x: u64, head: u64, load: u64) {
+    assert !(d.kind(x) is .Key)
+    d.slots[x] = Slot { head, load }
+}
+
+// ---- writing JSON
+
+/// Appends the document to `out` as compact JSON.
+@overflow(wrap)
+pub fn Document.write(mut d: Document, mut out: std.bytes.Bytes) {
+    let o: std.bytes.Bytes = std.mem.replace(mut d.output, std.bytes.Bytes.new())
+    // The longest number and its comma take 32 bytes, and an escaped character 6.
+    let room: u64 = d.text_end + d.escaped * 5 + d.slots.len() * 32 + PAD
+    if o.len() < room { o.resize(room, 0) }
+    let end: u64 = d.write_value(0, mut o.slice_mut(0, room), 0)
+    out.push_bytes(o.view_range(0, end))
+    d.output = move o
+}
+
+/// The document as compact JSON.
+pub fn Document.to_json(mut d: Document) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    d.write(mut out)
+    std.text.from_utf8_lossy(out)
+}
+
+/// Whether the buffers are worth keeping for the next document.
+priv fn small(d: Document) -> bool { d.slots.len() <= 1 << 16 && d.text.len() <= 1 << 20 }
+
+/// Writes the value `x` at `at` and returns the position after it.
+@overflow(wrap)
+priv fn Document.write_value(d: Document, x: u64, mut out: [u8], at: u64) -> u64 {
+    let slot: Slot = d.slots[x]
+    let tag: u64 = slot.head & 0xff
+    if tag <= ESCAPED { return d.write_text(slot, mut out, at) }
+    if tag == WHOLE { return write_i64(mut out, at, slot.load.to_i64()) }
+    let o: u64 = at
+    if tag == FLOAT { std.json.put_f64(mut out, mut o, std.f64.from_bits(slot.load)); return o }
+    // Eight bytes at once; the position counts only those that belong.
+    if tag == TRUE { std.bytes.store_u64_le_slice(mut out, o, 0x6575_7274); return o + 4 }
+    if tag == FALSE { std.bytes.store_u64_le_slice(mut out, o, 0x65_736c_6166); return o + 5 }
+    if tag == NULL { std.bytes.store_u64_le_slice(mut out, o, 0x6c6c_756e); return o + 4 }
+    let keyed: bool = tag == OBJECT
+    out[o] = if keyed { '{' } else { '[' }
+    o += 1
+    for i in slot.load..slot.load + (slot.head >> 8) {
+        if i > slot.load { out[o] = ','; o += 1 }
+        let entry: u64 = d.entries[i].to_u64()
+        if keyed {
+            o = d.write_text(d.slots[entry], mut out, o)
+            out[o] = ':'
+            o += 1
+            entry += 1
+        }
+        o = d.write_value(entry, mut out, o)
+    }
+    out[o] = if keyed { '}' } else { ']' }
+    o + 1
+}
+
+@overflow(wrap)
+priv fn Document.write_text(d: Document, s: Slot, mut out: [u8], at: u64) -> u64 {
+    let o: u64 = at + 1
+    out[at] = '"'
+    let n: u64 = s.head >> 8
+    if s.head & ESCAPED == 0 {
+        // Whole blocks: there is room after the end on both sides.
+        let text: [u8] = d.text.view_of()
+        let i: u64 = 0
+        while i < n { std.simd.u8x32.store(std.simd.u8x32.load(text, s.load + i), mut out, o + i); i += 32 }
+        o += n
+    } else {
+        for c in d.text_of(s) {
+            if c >= ' ' && c != '"' && c != '\\' { out[o] = c; o += 1; continue }
+            let short: u8 = match c { '"' | '\\' => c, '\n' => 'n', '\t' => 't', '\r' => 'r', 8 => 'b', 12 => 'f', _ => 'u' }
+            out[o] = '\\'
+            out[o + 1] = short
+            o += 2
+            if short == 'u' {
+                let low: u8 = c & 15
+                out[o] = '0'
+                out[o + 1] = '0'
+                out[o + 2] = '0' + (c >> 4)
+                out[o + 3] = if low < 10 { '0' + low } else { 'a' + low - 10 }
+                o += 4
+            }
+        }
+    }
+    out[o] = '"'
+    o + 1
+}
+
+@overflow(wrap)
+priv fn write_i64(mut out: [u8], at: u64, v: i64) -> u64 {
+    let o: u64 = at
+    let n: u64 = v.to_u64()
+    if v < 0 { out[o] = '-'; o += 1; n = 0u64 - n }
+    let len: u64 = 1
+    let top: u64 = 10
+    // `top` stops at 10^19, which no `i64` reaches.
+    while n >= top { len += 1; top = top * 10 }
+    let i: u64 = o + len
+    while n >= 100 {
+        let two: u64 = n % 100
+        n = n / 100
+        i -= 2
+        out[i] = '0' + (two / 10).to_u8()
+        out[i + 1] = '0' + (two % 10).to_u8()
+    }
+    if n >= 10 { out[i - 2] = '0' + (n / 10).to_u8() }
+    out[i - 1] = '0' + (n % 10).to_u8()
+    o + len
+}

@@ -106,6 +106,7 @@ pub fn build<S>(move state: S, r: Routes<S>) -> Ctx<S> fails { http.RouteConflic
         encoded: false,
         packed: std.bytes.Bytes.new(),
         json_room: 512,
+        document: Document.new(),
         then: .None,
         wait_ms: 0,
         out: std.bytes.Bytes.new(),

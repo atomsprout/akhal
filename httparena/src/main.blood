@@ -57,45 +57,22 @@ fn products(mut c: akhal.Ctx<State>) {
 fn reorder_document(mut c: akhal.Ctx<State>) {
     let k: i64 = c.query_i64("k") ?? -1
     if k < 0 { c.text(400, "k must be a whole number"); return }
-    let doc: std.json.Value = try { c.json<State, std.json.Value>()? } catch {
+    let doc: akhal.Document = try { c.document()? } catch {
         std.json.Bad { .. } => { c.text(400, "the body is not valid JSON"); return },
     }
-    c.send(200, reorder(move doc, k.to_u64()))
-}
-
-fn reorder(move v: std.json.Value, k: u64) -> std.json.Value {
-    match move v {
-        .List { items } => {
-            let n: u64 = items.len()
-            for i in 0..n { if nested(items[i]) { items[i] = reorder(std.mem.replace(mut items[i], .Null), k) } }
+    for x in 0..doc.count() {
+        if doc.kind(x) is .Array {
+            let n: u64 = doc.len(x)
             if n > 1 {
-                // The whole array reversed and then rotated right by `r` is the first `r` elements and the
-                // rest, each reversed where they are.
-                let r: u64 = k % n
-                reverse(mut items, 0, r)
-                reverse(mut items, r, n)
+                // The whole array reversed and then rotated right by `r` is the first `r` elements and
+                // the rest, each reversed where they are.
+                let r: u64 = k.to_u64() % n
+                doc.reverse(x, 0, r)
+                doc.reverse(x, r, n)
             }
-            .List { items }
-        },
-        .Object { keys, values } => {
-            for i in 0..values.len() { if nested(values[i]) { values[i] = reorder(std.mem.replace(mut values[i], .Null), k) } }
-            .Object { keys, values }
-        },
-        other => other,
+        }
     }
-}
-
-fn nested(v: std.json.Value) -> bool { v is .List { .. } || v is .Object { .. } }
-
-fn reverse(mut b: buf<std.json.Value>, from: u64, to: u64) {
-    let i: u64 = from
-    let j: u64 = to
-    while i + 1 < j {
-        j -= 1
-        let x: std.json.Value = std.mem.replace(mut b[i], .Null)
-        b[i] = std.mem.replace(mut b[j], move x)
-        i += 1
-    }
+    c.send_document(200, move doc)
 }
 
 /// `POST /echo`

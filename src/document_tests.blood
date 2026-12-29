@@ -1,0 +1,83 @@
+namespace akhal
+
+priv fn again(json: str) -> str fails { std.json.Bad } {
+    let d: Document = Document.new()
+    d.parse(json)?
+    d.to_json()
+}
+
+test "a document comes back as it was" {
+    for same in [
+        "{}", "[]", "[[],{},[[]]]", "null", "true", "\"\"", "{\"\":{\"a\":[1,-2,null,true,false]},\"a\":\"b\",\"A\":0}",
+        "[9007199254740991,-9007199254740991,9223372036854775807,-9223372036854775808,10000000,99999999,100000000]",
+        "[0.30000000000000004,1.5e-7,-0.1,5e-324,1.7976931348623157e308,123456.789]",
+        "\"0123456789012345678901234567890\"", "\"01234567890123456789012345678901\"", "\"012345678901234567890123456789012\"",
+        "\"é😀\u{7f}\"", "\"\\\"\\\\\\n\\t\\r\\b\\f\\u0000\\u001f\"",
+    ] { assert again(same)? == same.replace("e308", "e+308") }
+    let long: str = "[\"${"abc\\n".repeat(500)}\",\"${"é".repeat(5000)}\"]"
+    assert again(long)? == long
+}
+
+test "white space, escapes and other notations are read" {
+    assert again("\t{ \"a\" : [ 1 , 2 ]\r\n, \"b\":{ } } \n")? == "{\"a\":[1,2],\"b\":{}}"
+    assert again("[\"\\u0041\\/\\u00e9\\u20ac\\ud83d\\ude00\\\\u0041\"]")? == "[\"A/é€😀\\\\u0041\"]"
+    assert again("[2.5E-3,1.255E+2,1e2,-0,-0.0]")? == "[0.0025,125.5,100.0,0,-0.0]"
+}
+
+test "what is not JSON is refused" {
+    let deep: str = "[".repeat(513)
+    for bad in [
+        "", " ", "[", "]", "{", "[1", "[1,]", "[,1]", "[1 2]", "{\"a\"}", "{\"a\":}", "{\"a\":1,}", "{a:1}", "{1:1}", "[1}", "{\"a\":1]",
+        "01", "-", "-01", "1.", ".1", "1e", "1e+", "+1", "0x1", "NaN", "Infinity", "1e999", "tru", "nul", "falsy", "True", "[1]x", "1 1",
+        "\"", "\"a", "\"\\", "\"\\x\"", "\"\\u12\"", "\"\\u12g4\"", "\"\\ud800\"", "\"\\udc00\"", "\"\\ud800\\u0041\"", "\"\n\"", "\"\t\"",
+        "'a'", "[1]//", deep, "$deep${"]".repeat(513)}",
+    ] { assert (try again(bad)).is_err() }
+    let d: Document = Document.new()
+    assert (try d.parse(b"\"\xff\"")).is_err()
+    assert d.to_json() == "null"
+    assert again("${"[".repeat(512)}${"]".repeat(512)}")?.len() == 1024
+}
+
+test "a document can be looked at and changed" {
+    let d: Document = Document.new()
+    d.parse("{\"n\":7,\"x\":1.5,\"s\":\"hi\",\"b\":true,\"list\":[1,2,3,4],\"n\":8}")?
+    assert d.kind(0) is .Object && d.len(0) == 6 && d.key(0, 2) == "s" && d.kind(1) is .Key
+    let n: u64 = d.get(0, "n") ?? 0
+    let list: u64 = d.get(0, "list") ?? 0
+    assert d.as_i64(n) == .Some(7) && d.as_f64(n) == .Some(7.0) && d.as_str(n).is_none()
+    assert d.as_f64(d.at(0, 1)) == .Some(1.5) && d.as_i64(d.at(0, 1)).is_none()
+    assert d.as_str(d.at(0, 2)) == .Some("hi") && d.as_bool(d.at(0, 3)) == .Some(true)
+    assert d.get(0, "none").is_none() && d.get(list, "n").is_none() && d.len(n) == 0
+    d.reverse(list, 0, 4)
+    d.swap(list, 0, 1)
+    d.set_i64(d.at(list, 3), -5)
+    d.set_str(n, "a \"long\" text\n${"x".repeat(100)}")
+    d.set_f64(d.at(0, 1), 0.0 / 0.0)
+    d.set_bool(d.at(0, 3), false)
+    d.set_null(d.at(0, 5))
+    assert d.to_json() == "{\"n\":\"a \\\"long\\\" text\\n${"x".repeat(100)}\",\"x\":null,\"s\":\"hi\",\"b\":false,\"list\":[3,4,2,-5],\"n\":null}"
+    d.set_bool(list, true)
+    assert d.to_json().contains("\"list\":true")
+    d.parse("[1]")?
+    assert d.to_json() == "[1]"
+}
+
+test "a handler answers with the document it was sent" {
+    provide { Native } {
+        let r: Routes<u64> = routes()
+        r.post("/", turn)
+        let c: Ctx<u64> = build(0u64, r)?
+        for body in ["[1,2]", "[\"a\",{\"b\":[]}]"] {
+            let reply: str = c.exchange("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: ${body.len()}\r\n\r\n$body")
+            assert reply.contains("Content-Type: application/json\r\n")
+            assert reply.ends_with(if body.len() == 5 { "\r\n\r\n[2,1]" } else { "\r\n\r\n[{\"b\":[]},\"a\"]" })
+        }
+        assert c.exchange("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 1\r\n\r\n[").starts_with("HTTP/1.1 400")
+    }
+}
+
+priv fn turn(mut c: Ctx<u64>) {
+    let d: Document = try { c.document()? } catch { std.json.Bad { .. } => { c.text(400, "no"); return } }
+    d.reverse(0, 0, d.len(0))
+    c.send_document(200, move d)
+}
