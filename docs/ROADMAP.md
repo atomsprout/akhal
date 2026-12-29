@@ -10,6 +10,11 @@ Against entries of HttpArena on a 4-CPU VM, one CPU for the server: server CPU t
 µs, median of 3 to 7 runs of 2 seconds (2026-12-29). A dash is a test the entry does not take. Runs
 differ by 10% and more, and the leaderboard's 64-core machine may order them differently.
 
+Much of the spread is the VM: the same arithmetic on one CPU is about 1.5 times slower for seconds
+at a time while another CPU is busy, most likely because the host's cores are shared. It slows every
+entry, so compare many short, interleaved runs. json-tls is measured that way: the lower quartile of
+12 runs each.
+
 | | Akhal | zix | cinatra | blood-http-tuned | ntex |
 |---|---:|---:|---:|---:|---:|
 | baseline | 6.0 | 4.7 | 7.8 | 5.9 | 7.0 |
@@ -17,7 +22,7 @@ differ by 10% and more, and the leaderboard's 64-core machine may order them dif
 | async | 10.3 | – | 16.6 | 11.2 | 13.7 |
 | json | 73.1 | – | 91.9 | 68.4 | 173 |
 | json-comp | 32.2 | 43.1 | 37.3 | – | 34.4 |
-| json-tls | 18.2 | 17.2 | 13.4 | 12.6 | 17.4 |
+| json-tls | 17.4 | 17.4 | 13.7 | 14.0 | 19.3 |
 | 8gbit | 49.5 | – | 56.2 | 58.6 | 64.1 |
 | latency-10k | 15.4 | 14.8 | 14.9 | 14.1 | 21.9 |
 
@@ -48,7 +53,9 @@ differ by 10% and more, and the leaderboard's 64-core machine may order them dif
 
 1. **Optimise further.** Candidates:
    - fewer copies between the ring, OpenSSL and the send buffer for large TLS bodies;
-   - JSON over TLS, whose runs range from 13 to 20 µs for a reason not yet known;
+   - writing JSON of a known type, which json-tls and json-comp measure: of 15.9 µs per json-tls
+     request, 7.0 are spent in the handler and the framework, mostly on JSON, 6.1 in the kernel and
+     2.1 in OpenSSL;
    - short connections, where io_uring is no faster than epoll today.
 2. **Submit to HttpArena**, on hold for now, and read the result on its 64-core machine. A new
    framework enters as `experimental`, which the leaderboard hides by default, and Blood being a
