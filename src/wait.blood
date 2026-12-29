@@ -73,7 +73,7 @@ priv fn timer_pop(mut heap: Vec<Timer>) -> Timer {
 }
 
 /// Sets aside the request in `c`, whose bytes are at the front of the connection's `held`.
-priv fn park<S>(mut w: Worker<S>, id: u64) {
+priv fn park<S>(mut w: Worker<S>, id: u64) needs { Native } {
     if w.c.then is .Some(then) {
         let p: Parked<S> = Parked {
             conn: id.to_u32(), then, head: w.c.head,
@@ -86,7 +86,8 @@ priv fn park<S>(mut w: Worker<S>, id: u64) {
         let slot: u32 = (try w.parked_free.pop()).ok() ?? w.parked.len().to_u32()
         if slot.to_u64() == w.parked.len() { w.parked.push(move p) } else { w.parked[slot.to_u64()] = move p }
         w.conns[id].parked = slot + 1
-        timer_push(mut w.timers, Timer { at: w.us + w.c.wait_ms.to_i64() * 1000, slot })
+        // Not `w.us`: the request may have come in after that was read, and must not be answered early.
+        timer_push(mut w.timers, Timer { at: Native.now_us() + w.c.wait_ms.to_i64() * 1000, slot })
     }
     w.c.then = .None
 }
