@@ -5,7 +5,7 @@
   "type": "experimental",
   "mode": "tuned",
   "completeness": { "routing": true, "middleware": true, "request": true, "response": true },
-  "description": "Express-style framework for Blood: one process per CPU, io_uring for plain and, with OpenSSL, for TLS connections. JSON through Blood's standard library, gzip through the framework's compression middleware. mimalloc as the allocator.",
+  "description": "Express-style framework for Blood: one process per CPU, io_uring for plain and, with OpenSSL, for TLS connections. JSON through Blood's standard library and the framework's own document model, gzip through the framework's compression middleware. mimalloc as the allocator.",
   "repo": "https://github.com/atomsprout/akhal",
   "enabled": true,
   "tests": [

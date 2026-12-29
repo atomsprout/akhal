@@ -88,6 +88,7 @@ registered after it. Not calling `next` answers the request on the spot.
 | `c.header("accept")` | in any letter case |
 | `c.body()` | bytes, with chunked coding removed |
 | `c.json<State, T>()` | the body as `T`, or as a `std.json.Value` |
+| `c.document()` | the body as an `akhal.Document` |
 
 **The response**
 
@@ -95,11 +96,26 @@ registered after it. Not calling `next` answers the request on the spot.
 |---|---|
 | `c.text(200, s)`, `c.number(200, n)` | plain text |
 | `c.send(200, value)` | JSON |
+| `c.send_document(200, move doc)` | an `akhal.Document` as JSON |
 | `c.bytes(200, "image/png", b)` | anything else |
 | `c.set("Name", "value")`, `c.set_status(201)` | headers and status |
 | `c.close_after()` | close the connection afterwards |
 
 Akhal writes `Date`, `Content-Length`, `Content-Type` and `Connection` itself.
+
+**JSON of any shape.** `akhal.Document` is for JSON without a type to bind it to. Values are numbers
+that start at 0, the root:
+
+```blood
+let doc: akhal.Document = try { c.document()? } catch {
+    std.json.Bad { .. } => { c.text(400, "not JSON"); return },
+}
+if doc.get(0, "count") is .Some(x) { doc.set_i64(x, (doc.as_i64(x) ?? 0) + 1) }
+c.send_document(200, move doc)
+```
+
+It reads, replaces, swaps and reverses values, but does not add or remove them yet. Its memory
+serves the next request, so it takes about 40% less CPU per request than a `std.json.Value`.
 
 **Waiting.** `c.after(250, then)` runs the handler `then` on the same request 250 ms later, and the
 worker serves others meanwhile. Code after `c.next()` in middleware runs before the wait. Timers
@@ -165,7 +181,7 @@ Server CPU time per request for other work, median of 5 rounds of 1 second, on i
 | JSON, 40 items, gzip | 25.8 |
 | JSON, 40 items, over TLS | 16.1 |
 | Echo of 10 KB over TLS | 15.9 |
-| 11.5 KB JSON document of any shape, parsed, reordered and written | 73.4 |
+| HttpArena's JSON documents of any shape, 12.8 KB on average, read, reordered and written (with mimalloc) | 73.1 |
 
 Everything Akhal does in user space for a small `GET` takes about 105 ns, with 1 route or 500 and
 with 0 middleware or 10 (`bench/layers`). A request over a socket takes about 6,000 ns, nearly

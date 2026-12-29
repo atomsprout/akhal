@@ -1,13 +1,13 @@
 # akhal
 
 [Akhal](https://github.com/atomsprout/akhal) is an Express-style framework for Blood. This entry has
-**not been submitted** to HttpArena, and its validation has not been run on it.
+**not been submitted** to HttpArena. Its validation passes locally.
 
 | Profile | Route | What answers |
 |---|---|---|
 | baseline, limited-conn, connections-1m, latency-1m, latency-10k | `/baseline11` | `c.query_i64`, `c.body`, `c.number` |
 | async | `/delay/{ms}` | `c.after` |
-| json | `POST /json?k=` | `std.json.Value`, reordered in place |
+| json | `POST /json?k=` | `c.document`, an `akhal.Document`, reordered in place |
 | json-comp, json-tls | `/json/{count}?m=` | typed values through `c.send`, with the `akhal.compress` middleware |
 | 8gbit | `POST /echo` | `c.body`, `c.bytes` |
 
@@ -17,7 +17,8 @@
 - **Mode `tuned`**: Blood 0.0.26 is pre-alpha, and Akhal is pinned to a commit because it has no
   stable release. The settings are Akhal's defaults, apart from the allocator.
 - **CPU affinity**: Akhal starts one worker per CPU it may use and pins each to its own.
-- **TLS** is OpenSSL. **JSON** is `std.json`, from Blood's standard library.
+- **TLS** is OpenSSL. **JSON** of a known type is `std.json`, from Blood's standard library; JSON of
+  any shape is Akhal's own `Document`, which holds decoded copies of all keys and strings.
 - **Compression** is gzip by libdeflate at level 1, Akhal's default.
 - **Allocator**: the image preloads mimalloc in place of the C library's.
 

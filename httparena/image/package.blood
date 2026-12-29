@@ -5,7 +5,7 @@ Package {
     toolchain: "0.0.26"
     deps: [Dep {
         name: "akhal"
-        source: .Git { url: "https://github.com/atomsprout/akhal.git", rev: "d6016241eed6d7830f449ebe2eaa0f191980d1a3" }
+        source: .Git { url: "https://github.com/atomsprout/akhal.git", rev: "0bb8173f4b9b4d2116f2e627c9243652ed1e8887" }
         allow_ffi: true
         caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
     }]

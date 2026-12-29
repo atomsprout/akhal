@@ -4,8 +4,22 @@
 
 The fastest web framework that is still pleasant to write in: Express-style routes, middleware and
 context, with first place on [HttpArena](https://www.http-arena.com) as the measure. The project has
-no HttpArena result yet, and Akhal has not been compared directly with zix, which leads the baseline
-test among engines, or with cinatra, which leads the HTTP/1.1 composite among frameworks.
+no HttpArena result yet. Its validation passes on Akhal when run locally: 81 checks, none failed.
+
+Against entries of HttpArena on a 4-CPU VM, one CPU for the server: server CPU time per request in
+µs, median of 3 to 7 runs of 2 seconds (2026-12-29). A dash is a test the entry does not take. Runs
+differ by 10% and more, and the leaderboard's 64-core machine may order them differently.
+
+| | Akhal | zix | cinatra | blood-http-tuned | ntex |
+|---|---:|---:|---:|---:|---:|
+| baseline | 6.0 | 4.7 | 7.8 | 5.9 | 7.0 |
+| limited-conn | 6.9 | 7.0 | 10.6 | 8.2 | 8.9 |
+| async | 10.3 | – | 16.6 | 11.2 | 13.7 |
+| json | 73.1 | – | 91.9 | 68.4 | 173 |
+| json-comp | 32.2 | 43.1 | 37.3 | – | 34.4 |
+| json-tls | 18.2 | 17.2 | 13.4 | 12.6 | 17.4 |
+| 8gbit | 49.5 | – | 56.2 | 58.6 | 64.1 |
+| latency-10k | 15.4 | 14.8 | 14.9 | 14.1 | 21.9 |
 
 ## Done
 
@@ -26,15 +40,19 @@ test among engines, or with cinatra, which leads the HTTP/1.1 composite among fr
    HTTPS moved to io_uring. Compression moved from brotli to gzip by libdeflate at level 1: bodies
    are about 12% larger than with brotli, in half the compression time.
 
+5. **JSON of any shape.** `akhal.Document` keeps a document in flat buffers that are used again:
+   124 µs before, 73 µs after on HttpArena's documents. What is left is mostly mispredicted branches,
+   which depend on the documents; fewer calls, fewer branches and PGO gained nothing measurable.
+
 ## Next
 
 1. **Optimise further.** Candidates:
    - fewer copies between the ring, OpenSSL and the send buffer for large TLS bodies;
-   - parsing JSON of any shape with fewer allocations;
+   - JSON over TLS, whose runs range from 13 to 20 µs for a reason not yet known;
    - short connections, where io_uring is no faster than epoll today.
 2. **Submit to HttpArena**, on hold for now, and read the result on its 64-core machine. A new
    framework enters as `experimental`, which the leaderboard hides by default, and Blood being a
-   pre-release makes the entry `tuned`. Its validation has not been run on Akhal yet.
+   pre-release makes the entry `tuned`.
 
 ## Later
 
