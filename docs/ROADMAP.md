@@ -25,6 +25,15 @@ lower quartile of 12 runs each.
 | json-tls | 13.2 | 16.8 | 12.3 | 11.7 | 16.1 |
 | 8gbit | 49.5 | – | 56.2 | 58.6 | 64.1 |
 | latency-10k | 15.4 | 14.8 | 14.9 | 14.1 | 21.9 |
+| latency-1m, scaled | 10.7 | 10.6 | 11.0 | 9.5 | 14.9 |
+| connections-1m, scaled | 32.8 | 32.9 | 30.1 | 30.3 | 39.2 |
+| connections-1m, bytes per connection | 2,293 | 9,829 | 4,563 | 1,560 | 7,046 |
+
+The two million-scale profiles are cut to the 64th of the bench host that one CPU is:
+latency-1m at 15,625 requests a second over 1,024 connections, connections-1m with 15,625
+connections held, each sending a request every four seconds. Every entry held every connection and
+kept the rate. Neither shows what only a million connections would, such as a table that cannot
+grow.
 
 ## Done
 
@@ -58,7 +67,9 @@ lower quartile of 12 runs each.
    - fewer copies between the ring, OpenSSL and the send buffer for large TLS bodies;
    - json-tls, about 1.5 µs behind the first: the handler's copies of the products take about 0.7 µs,
      and the kernel and OpenSSL about 8 µs together;
-   - short connections, where io_uring is no faster than epoll today.
+   - memory per held connection, 2.3 KB against 1.6 KB for the least, which counts for a quarter
+     of connections-1m;
+   - the per-request cost when requests come one at a time, as in latency-1m and connections-1m.
 2. **Submit to HttpArena**, on hold for now, and read the result on its 64-core machine. A new
    framework enters as `experimental`, which the leaderboard hides by default, and Blood being a
    pre-release makes the entry `tuned`.
