@@ -1,0 +1,36 @@
+/// The calls into `native/akhal.c`. Descriptors are raw because a worker keeps them in its own
+/// table and closes each one once.
+namespace akhal
+
+/// Provide it in `main` beside `std.sys.Host`; Akhal is its only caller.
+pub extern service Native {
+    priv fn recv(fd: i32, mut buf: [u8]) -> i64 = "akhal_recv"
+    priv fn send(fd: i32, buf: [u8]) -> i64 = "akhal_send"
+    priv fn close(fd: i32) = "akhal_close"
+    priv fn accept(listener: i32) -> i32 = "akhal_accept"
+    priv fn listener_options(fd: i32) = "akhal_listener_options"
+    priv fn epoll_new() -> i32 = "akhal_epoll_new"
+    priv fn epoll_add(ep: i32, fd: i32, token: u32, edge: bool) -> i32 = "akhal_epoll_add"
+    priv fn epoll_del(ep: i32, fd: i32) = "akhal_epoll_del"
+    priv fn epoll_wait(ep: i32, mut out: [u32], timeout_ms: i32) -> i32 = "akhal_epoll_wait"
+    priv fn now_ms() -> i64 = "akhal_now_ms"
+    priv fn unix_seconds() -> i64 = "akhal_unix_seconds"
+    priv fn supervise_begin() = "akhal_supervise_begin"
+    priv fn stopping() -> bool = "akhal_stopping"
+    priv fn fork(cpu: i32) -> i32 = "akhal_fork"
+    priv fn cpus() -> i32 = "akhal_cpus"
+    priv fn wait_child() -> i32 = "akhal_wait_child"
+    priv fn terminate(pid: i32) = "akhal_terminate"
+    priv fn sleep_ms(ms: u32) = "akhal_sleep_ms"
+    priv fn exit(code: i32) = "akhal_exit"
+    priv fn tls_new(cert: std.ffi.CStr, key: std.ffi.CStr) -> u64 = "akhal_tls_new"
+    priv fn tls_open(ctx: u64, fd: i32) -> u64 = "akhal_tls_open"
+    priv fn tls_read(ssl: u64, mut buf: [u8]) -> i64 = "akhal_tls_read"
+    priv fn tls_write(ssl: u64, buf: [u8]) -> i64 = "akhal_tls_write"
+    priv fn tls_close(ssl: u64, clean: bool) = "akhal_tls_close"
+}
+
+/// What the I/O calls return when there is nothing to do now. Lower is a dead connection.
+priv const AGAIN: i64 = -1
+/// Set by `epoll_wait` in the token of a connection whose peer has hung up.
+priv const HUNG_UP: u32 = 0x8000_0000

@@ -1,0 +1,60 @@
+/// `blood run hello.main`, then `curl localhost:8080/hello/ada`.
+namespace hello
+
+@derive(std.Json)
+struct Note { id: u64, text: str }
+
+@derive(std.Json)
+struct Draft { text: str }
+
+/// Every worker process has its own notes. Shared data belongs in a database.
+struct State { notes: Vec<Note> }
+
+fn server_name(mut c: akhal.Ctx<State>) {
+    c.set("Server", "akhal")
+    c.next()
+}
+
+fn require_key(mut c: akhal.Ctx<State>) {
+    if c.header("x-api-key") == .Some("secret") { c.next() } else { c.text(401, "a key is required\n") }
+}
+
+fn hello(mut c: akhal.Ctx<State>) {
+    let name: str = c.param("name") ?? "you"
+    c.text(200, "hello $name\n")
+}
+
+fn list_notes(mut c: akhal.Ctx<State>) {
+    let notes: Vec<Note> = c.state.notes.clone()
+    c.send(200, notes)
+}
+
+fn add_note(mut c: akhal.Ctx<State>) {
+    let draft: Draft = try { c.json<State, Draft>()? } catch {
+        std.json.Bad { .. } => { c.text(400, "expected {\"text\": \"...\"}\n"); return },
+    }
+    let note: Note = Note { id: c.state.notes.len() + 1, text: draft.text }
+    c.state.notes.push(note.clone())
+    c.send(201, note)
+}
+
+fn app() -> akhal.Routes<State> {
+    let app: akhal.Routes<State> = akhal.routes()
+    app.wrap(server_name)
+    app.get("/hello/{name}", hello)
+
+    let api: akhal.Routes<State> = akhal.routes()
+    api.wrap(require_key)
+    api.get("/notes", list_notes)
+    api.post("/notes", add_note)
+    app.mount("/api", api)
+    app
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, akhal.Native } {
+        try { akhal.serve(State { notes: [] }, app(), akhal.Options { port: 8080 })?; 0 } catch {
+            e => { std.sys.Stdio.eprintln("hello: $e"); 1 },
+        }
+    }
+}

@@ -1,0 +1,6 @@
+.blood/
+/out/
+*.o
+/bench/ntex/target/
+/bench/gin/bench-gin
+/bench/out/

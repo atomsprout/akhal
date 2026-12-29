@@ -1,0 +1,152 @@
+/// Request bytes in, response bytes out. Nothing here touches a socket, so the server and
+/// `Ctx.exchange` in tests run the same code.
+namespace akhal
+
+/// The longest request body taken unless `Options.max_body` says otherwise.
+pub const MAX_BODY: u64 = 1_048_576
+/// Answers a connection may have waiting before Akhal stops taking its pipelined requests.
+priv const MAX_QUEUED: u64 = 256 * 1024
+
+@derive(Copy, Eq, Show)
+priv enum After {
+    /// The bytes left over are the start of a request.
+    More,
+    /// Whole requests may be left; send what is queued first.
+    Paused,
+    /// Send what is queued, then close.
+    Close,
+}
+
+@derive(Copy)
+priv struct Fed { used: u64, after: After }
+
+/// Answers the requests in `c.rx[0..have]` into `c.out`.
+priv fn feed<S>(mut c: Ctx<S>, have: u64, max_body: u64) -> Fed {
+    let at: u64 = 0
+    while at < have {
+        if c.out.len() >= MAX_QUEUED { return Fed { used: at, after: .Paused } }
+        let scan: u64 = 0
+        match http.next_head(c.rx.view_range(at, have), mut scan) {
+            .More => break,
+            .Refused { status, at: _ } => { refuse(mut c, status); return Fed { used: have, after: .Close } },
+            .Whole { head, end } => {
+                let body: u64 = at + end
+                let stop: u64 = 0
+                if head.chunked {
+                    c.chunked.clear()
+                    let d: http.ChunkedDecoder = http.ChunkedDecoder.new()
+                    let used: u64 = try { d.feed_bounded(c.rx.view_range(body, have), mut c.chunked, max_body)? } catch {
+                        http.BadReply { .. } => { refuse(mut c, 400); return Fed { used: have, after: .Close } },
+                        http.BodyTooLarge { .. } => { refuse(mut c, 413); return Fed { used: have, after: .Close } },
+                    }
+                    if !d.is_done() {
+                        // Chunk framing may not outgrow what it carries without end.
+                        if have - body > max_body * 2 + 65_536 { refuse(mut c, 413); return Fed { used: have, after: .Close } }
+                        expect(mut c, head, have == body)
+                        break
+                    }
+                    stop = body + used
+                } else {
+                    if head.content_length > max_body { refuse(mut c, 413); return Fed { used: have, after: .Close } }
+                    if have - body < head.content_length { expect(mut c, head, have == body); break }
+                    stop = body + head.content_length
+                }
+                c.base = at
+                c.end = stop
+                c.body_from = body
+                c.body_to = stop
+                c.head = head
+                answer(mut c)
+                at = stop
+                if c.close { return Fed { used: have, after: .Close } }
+            },
+        }
+    }
+    Fed { used: at, after: .More }
+}
+
+/// Tells a client that waits for permission to send its body to go on.
+priv fn expect<S>(mut c: Ctx<S>, head: http.RequestHead, none_yet: bool) {
+    if head.expect_continue && none_yet { c.out.push_str("HTTP/1.1 100 Continue\r\n\r\n") }
+}
+
+priv fn refuse<S>(mut c: Ctx<S>, status: u16) {
+    reset(mut c)
+    c.head = NO_HEAD
+    c.close = true
+    c.text(status, http.reason(status))
+    write_response(mut c)
+}
+
+priv fn reset<S>(mut c: Ctx<S>) {
+    c.code = 200
+    c.kind = ""
+    c.fields.clear()
+    c.out_body.clear()
+    c.param_count = 0
+}
+
+priv fn answer<S>(mut c: Ctx<S>) {
+    reset(mut c)
+    c.close = !c.head.keep_alive
+    let from: u64 = c.head.target.off.to_u64()
+    let none: u64 = c.table.starts.len() - 2
+    let status: u16 = 0
+    let allow: str = ""
+    let spans: [http.ParamSpan; 16] = [http.ParamSpan { off: 0, len: 0 }; 16]
+    match c.table.router.match_target_bytes(c.head.method, wire_of(c)[from..from + c.head.target.len.to_u64()], mut spans) {
+        .Found { index, param_count, .. } => { c.route = index; c.param_count = param_count.to_u64(); c.params = spans },
+        .WrongMethod { allow: a } => { status = 405; allow = a.to_owned() },
+        .OptionsStar { allow: a } => { status = 204; allow = a.to_owned() },
+        .NotFound => status = 404,
+        _ => status = 400,
+    }
+    if status != 0 {
+        c.route = none
+        if !allow.is_empty() { c.set("Allow", allow) }
+        if status == 204 { c.code = 204 } else { c.text(status, http.reason(status)) }
+    }
+    c.step = c.table.starts[c.route]
+    c.stop = c.table.starts[c.route + 1]
+    c.next()
+    write_response(mut c)
+}
+
+priv fn write_response<S>(mut c: Ctx<S>) {
+    let line: str = http.status_line(c.code)
+    if line.is_empty() || c.code < 200 {
+        // A status without a reason phrase is legal, one outside 200..=599 is a bug in the handler.
+        if c.code < 200 || c.code > 599 { c.code = 500; c.out_body.clear() }
+        c.out.push_str("HTTP/1.1 ")
+        c.out.push_u64(c.code.to_u64())
+        c.out.push_str(" \r\n")
+    } else {
+        c.out.push_str(line)
+    }
+    c.out.push_bytes(c.date)
+    let bare: bool = c.code == 204 || c.code == 304
+    if !bare {
+        if !c.kind.is_empty() {
+            c.out.push_str("Content-Type: ")
+            c.out.push_str(c.kind)
+            c.out.push_str("\r\n")
+        }
+        c.out.push_str("Content-Length: ")
+        c.out.push_u64(c.out_body.len())
+        c.out.push_str("\r\n")
+    }
+    c.out.push_bytes(c.fields)
+    if c.close { c.out.push_str("Connection: close\r\n") }
+    else if c.head.minor == 0 { c.out.push_str("Connection: keep-alive\r\n") }
+    c.out.push_str("\r\n")
+    if !bare && !(c.head.method is .Head) { c.out.push_bytes(c.out_body) }
+}
+
+/// Answers the raw requests in `wire` and returns the raw responses, without a socket. For tests.
+pub fn Ctx.exchange<S>(mut c: Ctx<S>, wire: str) -> str {
+    c.rx.clear()
+    c.rx.push_str(wire)
+    c.out.clear()
+    let _ = feed(mut c, c.rx.len(), MAX_BODY)
+    std.text.from_utf8_lossy(c.out)
+}

@@ -1,0 +1,5 @@
+/// The endpoints of the HttpArena HTTP/1.1 tests that Akhal covers so far, for `bench/run.sh`.
+Package {
+    name: "bench"
+    deps: [Dep { name: "akhal", allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }]
+}

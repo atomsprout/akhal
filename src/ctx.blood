@@ -1,0 +1,214 @@
+/// Akhal: an Express-style HTTP framework.
+///
+/// A handler is a `fn(mut Ctx<S>)`. Middleware is the same thing and calls `c.next()` to run what
+/// comes after it. `S` is the application's own state: every worker process has one, and handlers
+/// reach it as `c.state`.
+///
+/// This file holds what a handler sees: the request, the response being built, and `next`.
+namespace akhal
+
+/// The most path parameters one route can have.
+pub const MAX_PARAMS: u64 = 16
+
+/// One request and the response to it. A worker has a single `Ctx` and uses it for every request,
+/// so a request allocates nothing here once the buffers have grown.
+pub struct Ctx<S> {
+    /// The application's state in this worker process.
+    pub state: S,
+    priv table: Table<S>,
+    priv rx: std.bytes.Bytes,
+    /// Where the current request starts in `rx`; the offsets in `head` count from here.
+    priv base: u64,
+    priv end: u64,
+    priv head: http.RequestHead,
+    priv body_from: u64,
+    priv body_to: u64,
+    /// The decoded body of a chunked request.
+    priv chunked: std.bytes.Bytes,
+    priv route: u64,
+    priv params: [http.ParamSpan; 16],
+    priv param_count: u64,
+    /// The handlers still to run: `table.chain[step..stop]`.
+    priv step: u64,
+    priv stop: u64,
+    priv code: u16,
+    priv kind: str,
+    /// Extra header lines, each ending in CRLF.
+    priv fields: std.bytes.Bytes,
+    priv out_body: std.bytes.Bytes,
+    priv close: bool,
+    /// Responses not sent yet.
+    priv out: std.bytes.Bytes,
+    priv date: [u8; 37],
+}
+
+/// Runs the next middleware or the handler. Code after `c.next()` runs once the response has been
+/// built; a middleware that never calls it answers the request itself.
+pub fn Ctx.next<S>(mut c: Ctx<S>) {
+    if c.step >= c.stop { return }
+    let f = c.table.chain[c.step]
+    c.step += 1
+    f(mut c)
+}
+
+// ---- the request
+
+pub fn Ctx.method<S>(c: Ctx<S>) -> http.Method { c.head.method }
+
+priv fn wire_of<S>(c: Ctx<S>) -> [u8] from { c } { c.rx.view_range(c.base, c.end) }
+
+/// The path as it was sent, without the query.
+pub fn Ctx.path<S>(c: Ctx<S>) -> [u8] from { c } { http.path_bytes(wire_of(c), c.head) }
+
+/// The query as it was sent, without the `?`.
+pub fn Ctx.raw_query<S>(c: Ctx<S>) -> [u8] from { c } {
+    let from: u64 = c.head.target.off.to_u64() + c.head.path_len.to_u64() + 1
+    let to: u64 = c.head.target.off.to_u64() + c.head.target.len.to_u64()
+    if from < to { wire_of(c)[from..to] } else { wire_of(c)[0..0] }
+}
+
+/// The path parameter `name`, percent-decoded. `None` when the route has no such parameter or its
+/// value is not valid UTF-8.
+pub fn Ctx.param<S>(c: Ctx<S>, name: str) -> Option<str> { decoded(c.raw_param(name)?, false) }
+
+/// The path parameter `name` as it was sent.
+pub fn Ctx.raw_param<S>(c: Ctx<S>, name: str) -> Option<[u8]> from { c } {
+    let names: view Vec<str> = c.table.names[c.route]
+    for i in 0..c.param_count {
+        if i < names.len() && names[i] == name {
+            let at: u64 = c.head.target.off.to_u64() + c.params[i].off.to_u64()
+            return .Some(wire_of(c)[at..at + c.params[i].len.to_u64()])
+        }
+    }
+    .None
+}
+
+/// The first query parameter `name`, decoded.
+pub fn Ctx.query<S>(c: Ctx<S>, name: str) -> Option<str> { decoded(c.raw_query_value(name)?, true) }
+
+/// The first query parameter `name` as it was sent. `name` is compared without decoding.
+pub fn Ctx.raw_query_value<S>(c: Ctx<S>, name: str) -> Option<[u8]> from { c } {
+    let q: [u8] = c.raw_query()
+    let key: [u8] = name
+    let at: u64 = 0
+    while at < q.len {
+        let end: u64 = std.bytes.find_byte(q, at, q.len, '&')
+        let eq: u64 = std.bytes.find_byte(q, at, end, '=')
+        if q[at..eq].eq(key) { return .Some(q[std.num.min(eq + 1, end)..end]) }
+        at = end + 1
+    }
+    .None
+}
+
+/// The query parameter `name` as a decimal integer; `None` when it is missing or not one.
+pub fn Ctx.query_i64<S>(c: Ctx<S>, name: str) -> Option<i64> { parse_i64(c.raw_query_value(name)?) }
+
+/// The path parameter `name` as a decimal integer; `None` when it is missing or not one.
+pub fn Ctx.param_i64<S>(c: Ctx<S>, name: str) -> Option<i64> { parse_i64(c.raw_param(name)?) }
+
+/// The first header `name`, in any letter case.
+pub fn Ctx.header<S>(c: Ctx<S>, name: str) -> Option<str> {
+    let rx: [u8] = wire_of(c)
+    let span: std.bytes.Span = try { http.header(rx, c.head, name)? } catch { std.NotFound {} => return .None }
+    let from: u64 = span.off.to_u64()
+    (try std.text.from_utf8_slice(rx[from..from + span.len.to_u64()])).ok()
+}
+
+/// The whole body, with chunked transfer coding removed.
+pub fn Ctx.body<S>(c: Ctx<S>) -> [u8] from { c } {
+    if c.head.chunked { c.chunked.view_of() } else { c.rx.view_range(c.body_from, c.body_to) }
+}
+
+/// The body decoded as JSON.
+pub fn Ctx.json<S, T: std.Json>(c: Ctx<S>) -> T fails { std.json.Bad } { std.json.decode_bytes<T>(c.body())? }
+
+/// An integer of at most 18 digits with an optional sign, and nothing else.
+@overflow(wrap)
+pub fn parse_i64(b: [u8]) -> Option<i64> {
+    let i: u64 = 0
+    let neg: bool = b.len > 0 && b[0] == '-'
+    if b.len > 0 && (b[0] == '-' || b[0] == '+') { i = 1 }
+    if i == b.len || b.len - i > 18 { return .None }
+    let v: i64 = 0
+    while i < b.len {
+        let d: u8 = b[i] - '0'
+        if d > 9 { return .None }
+        v = v * 10 + d.to_i64()
+        i += 1
+    }
+    .Some(if neg { 0 - v } else { v })
+}
+
+priv fn hex(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { return .Some(b - '0') }
+    let low: u8 = b | 0x20
+    if low >= 'a' && low <= 'f' { .Some(low - 'a' + 10) } else { .None }
+}
+
+priv fn decoded(raw: [u8], plus: bool) -> Option<str> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw.len)
+    let i: u64 = 0
+    while i < raw.len {
+        let b: u8 = raw[i]
+        if b == '%' {
+            if raw.len - i < 3 { return .None }
+            out.push_byte(hex(raw[i + 1])? * 16 + hex(raw[i + 2])?)
+            i += 3
+        } else {
+            out.push_byte(if plus && b == '+' { ' ' } else { b })
+            i += 1
+        }
+    }
+    (try out.into_str()).ok()
+}
+
+// ---- the response
+
+/// The response's status, 200 until something sets it.
+pub fn Ctx.status<S>(c: Ctx<S>) -> u16 { c.code }
+
+pub fn Ctx.set_status<S>(mut c: Ctx<S>, status: u16) { c.code = status }
+
+/// Adds a header line. Akhal writes `Date`, `Content-Length`, `Content-Type` and `Connection`
+/// itself, so those are ignored here, and so is a name or value HTTP does not allow.
+pub fn Ctx.set<S>(mut c: Ctx<S>, name: str, value: str) {
+    let n: [u8] = name
+    let v: [u8] = value
+    if n.len == 0 { return }
+    for b in n { if !http.is_tchar(b) { return } }
+    for b in v { if !http.is_field_byte(b) { return } }
+    for own in ["date", "content-length", "content-type", "connection", "transfer-encoding"] {
+        if std.bytes.eq_ignore_ascii_case(n, 0, n.len, own) { return }
+    }
+    c.fields.push_bytes(n)
+    c.fields.push_str(": ")
+    c.fields.push_bytes(v)
+    c.fields.push_str("\r\n")
+}
+
+/// Answers with `body` as plain text.
+pub fn Ctx.text<S>(mut c: Ctx<S>, status: u16, body: str) { c.bytes(status, "text/plain; charset=utf-8", body) }
+
+/// Answers with a decimal number as plain text.
+pub fn Ctx.number<S>(mut c: Ctx<S>, status: u16, value: i64) {
+    c.bytes(status, "text/plain", "")
+    c.out_body.push_i64(value)
+}
+
+/// Answers with `value` as JSON.
+pub fn Ctx.send<S, T: std.Json>(mut c: Ctx<S>, status: u16, value: T) {
+    c.bytes(status, "application/json", std.json.encode<T>(value))
+}
+
+/// Answers with `body` of media type `kind`. A `kind` that is no valid header value is dropped.
+pub fn Ctx.bytes<S>(mut c: Ctx<S>, status: u16, kind: str, body: [u8]) {
+    c.code = status
+    c.kind = kind.clone()
+    let k: [u8] = kind
+    for b in k { if !http.is_field_byte(b) { c.kind = ""; break } }
+    c.out_body.clear()
+    c.out_body.push_bytes(body)
+}
+
+/// Closes the connection after this response.
+pub fn Ctx.close_after<S>(mut c: Ctx<S>) { c.close = true }

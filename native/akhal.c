@@ -1,0 +1,222 @@
+// The system calls and the OpenSSL calls Akhal makes, behind flat functions.
+// I/O functions return a byte count, 0 for end of stream, -1 for "try again", -2 for a dead peer.
+#define _GNU_SOURCE
+#include <errno.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <openssl/err.h>
+#include <openssl/ssl.h>
+#include <sched.h>
+#include <signal.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/epoll.h>
+#include <sys/prctl.h>
+#include <sys/resource.h>
+#include <sys/socket.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+#define AGAIN (-1)
+#define DEAD (-2)
+
+static int64_t io_error(void) {
+    return errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR ? AGAIN : DEAD;
+}
+
+int64_t akhal_recv(int32_t fd, uint8_t *buf, size_t len) {
+    ssize_t n = recv(fd, buf, len, 0);
+    return n >= 0 ? n : io_error();
+}
+
+int64_t akhal_send(int32_t fd, const uint8_t *buf, size_t len) {
+    ssize_t n = send(fd, buf, len, MSG_NOSIGNAL);
+    return n >= 0 ? n : io_error();
+}
+
+void akhal_close(int32_t fd) { close(fd); }
+
+// A descriptor, -1 when none is waiting, -2 when the process is out of descriptors or memory.
+int32_t akhal_accept(int32_t listener) {
+    for (;;) {
+        int fd = accept4(listener, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
+        if (fd >= 0) return fd;
+        if (errno == EINTR || errno == ECONNABORTED) continue;
+        return errno == EMFILE || errno == ENFILE || errno == ENOBUFS || errno == ENOMEM ? DEAD : AGAIN;
+    }
+}
+
+// Accepted sockets inherit TCP_NODELAY from their listener.
+void akhal_listener_options(int32_t fd) {
+    int one = 1;
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+}
+
+int32_t akhal_epoll_new(void) { return epoll_create1(EPOLL_CLOEXEC); }
+
+int32_t akhal_epoll_add(int32_t ep, int32_t fd, uint32_t token, bool edge) {
+    struct epoll_event ev = {0};
+    ev.events = edge ? (uint32_t)(EPOLLIN | EPOLLOUT | EPOLLRDHUP) | EPOLLET : (uint32_t)EPOLLIN;
+    ev.data.u32 = token;
+    return epoll_ctl(ep, EPOLL_CTL_ADD, fd, &ev);
+}
+
+void akhal_epoll_del(int32_t ep, int32_t fd) { epoll_ctl(ep, EPOLL_CTL_DEL, fd, NULL); }
+
+// Fills `out` with one word per event: the token, with the top bit set when the peer hung up.
+int32_t akhal_epoll_wait(int32_t ep, uint32_t *out, size_t cap, int32_t timeout_ms) {
+    struct epoll_event ev[512];
+    int max = cap < 512 ? (int)cap : 512;
+    int n = epoll_wait(ep, ev, max, timeout_ms);
+    if (n < 0) return errno == EINTR ? 0 : -1;
+    for (int i = 0; i < n; i++) {
+        uint32_t hup = ev[i].events & (EPOLLRDHUP | EPOLLHUP | EPOLLERR) ? 0x80000000u : 0;
+        out[i] = ev[i].data.u32 | hup;
+    }
+    return n;
+}
+
+int64_t akhal_now_ms(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC_COARSE, &t);
+    return (int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
+}
+
+int64_t akhal_unix_seconds(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_REALTIME_COARSE, &t);
+    return t.tv_sec;
+}
+
+// ---- processes
+
+static volatile sig_atomic_t stopping;
+static void on_stop(int sig) { (void)sig; stopping = 1; }
+
+static void stop_signals(int how) {
+    sigset_t set;
+    sigemptyset(&set);
+    sigaddset(&set, SIGTERM);
+    sigaddset(&set, SIGINT);
+    sigprocmask(how, &set, NULL);
+}
+
+void akhal_supervise_begin(void) {
+    struct rlimit r;
+    if (getrlimit(RLIMIT_NOFILE, &r) == 0) { r.rlim_cur = r.rlim_max; setrlimit(RLIMIT_NOFILE, &r); }
+    struct sigaction sa = {0};
+    sa.sa_handler = on_stop;  // no SA_RESTART: waitpid and epoll_wait must return
+    sigaction(SIGTERM, &sa, NULL);
+    sigaction(SIGINT, &sa, NULL);
+}
+
+bool akhal_stopping(void) { return stopping != 0; }
+
+// 0 in the child, which dies with its parent and, when `cpu` is not negative, stays on one of the
+// CPUs the process may use.
+int32_t akhal_fork(int32_t cpu) {
+    pid_t parent = getpid();
+    stop_signals(SIG_BLOCK);
+    pid_t pid = fork();
+    stop_signals(SIG_UNBLOCK);
+    if (pid != 0) return pid;
+    prctl(PR_SET_PDEATHSIG, SIGTERM);
+    if (getppid() != parent) _exit(0);
+    cpu_set_t all, one;
+    if (cpu >= 0 && sched_getaffinity(0, sizeof all, &all) == 0) {
+        int nth = cpu;
+        for (int c = 0; c < CPU_SETSIZE; c++) {
+            if (CPU_ISSET(c, &all) && nth-- == 0) {
+                CPU_ZERO(&one);
+                CPU_SET(c, &one);
+                sched_setaffinity(0, sizeof one, &one);
+                break;
+            }
+        }
+    }
+    return 0;
+}
+
+int32_t akhal_cpus(void) {
+    cpu_set_t all;
+    return sched_getaffinity(0, sizeof all, &all) == 0 ? CPU_COUNT(&all) : 1;
+}
+
+// The process that ended, 0 when a signal interrupted the wait, -1 when there are none.
+int32_t akhal_wait_child(void) {
+    pid_t pid = waitpid(-1, NULL, 0);
+    return pid > 0 ? pid : errno == EINTR ? 0 : -1;
+}
+
+void akhal_terminate(int32_t pid) { if (pid > 0) kill(pid, SIGTERM); }
+void akhal_sleep_ms(uint32_t ms) { usleep(ms * 1000); }
+void akhal_exit(int32_t code) { _exit(code); }
+
+// ---- TLS
+
+static int pick_http11(SSL *ssl, const unsigned char **out, unsigned char *outlen,
+                       const unsigned char *in, unsigned int inlen, void *arg) {
+    static const unsigned char ours[] = "\x08http/1.1";
+    (void)ssl; (void)arg;
+    if (SSL_select_next_proto((unsigned char **)out, outlen, ours, sizeof ours - 1, in, inlen) != OPENSSL_NPN_NEGOTIATED)
+        return SSL_TLSEXT_ERR_ALERT_FATAL;
+    return SSL_TLSEXT_ERR_OK;
+}
+
+// 0 when the certificate or the key cannot be used.
+uint64_t akhal_tls_new(const char *cert, const char *key) {
+    SSL_CTX *ctx = SSL_CTX_new(TLS_server_method());
+    if (!ctx) return 0;
+    SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION);
+    SSL_CTX_set_options(ctx, SSL_OP_NO_RENEGOTIATION | SSL_OP_NO_COMPRESSION);
+    SSL_CTX_set_mode(ctx, SSL_MODE_ENABLE_PARTIAL_WRITE | SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER | SSL_MODE_RELEASE_BUFFERS);
+    SSL_CTX_set_alpn_select_cb(ctx, pick_http11, NULL);
+    if (SSL_CTX_use_certificate_chain_file(ctx, cert) != 1 ||
+        SSL_CTX_use_PrivateKey_file(ctx, key, SSL_FILETYPE_PEM) != 1 ||
+        SSL_CTX_check_private_key(ctx) != 1) {
+        ERR_clear_error();
+        SSL_CTX_free(ctx);
+        return 0;
+    }
+    return (uint64_t)(uintptr_t)ctx;
+}
+
+uint64_t akhal_tls_open(uint64_t ctx, int32_t fd) {
+    SSL *ssl = SSL_new((SSL_CTX *)(uintptr_t)ctx);
+    if (!ssl) return 0;
+    if (SSL_set_fd(ssl, fd) != 1) { SSL_free(ssl); return 0; }
+    SSL_set_accept_state(ssl);
+    return (uint64_t)(uintptr_t)ssl;
+}
+
+static int64_t tls_result(SSL *ssl, int r) {
+    int e = SSL_get_error(ssl, r);
+    if (e == SSL_ERROR_WANT_READ || e == SSL_ERROR_WANT_WRITE) return AGAIN;
+    ERR_clear_error();
+    return e == SSL_ERROR_ZERO_RETURN ? 0 : DEAD;
+}
+
+int64_t akhal_tls_read(uint64_t s, uint8_t *buf, size_t len) {
+    SSL *ssl = (SSL *)(uintptr_t)s;
+    int r = SSL_read(ssl, buf, len > INT32_MAX ? INT32_MAX : (int)len);
+    return r > 0 ? r : tls_result(ssl, r);
+}
+
+int64_t akhal_tls_write(uint64_t s, const uint8_t *buf, size_t len) {
+    SSL *ssl = (SSL *)(uintptr_t)s;
+    int r = SSL_write(ssl, buf, len > INT32_MAX ? INT32_MAX : (int)len);
+    if (r > 0) return r;
+    int64_t e = tls_result(ssl, r);
+    return e == 0 ? DEAD : e;
+}
+
+// `clean` sends close_notify first; it must be false after a fatal error.
+void akhal_tls_close(uint64_t s, bool clean) {
+    SSL *ssl = (SSL *)(uintptr_t)s;
+    if (clean && SSL_is_init_finished(ssl)) SSL_shutdown(ssl);
+    ERR_clear_error();
+    SSL_free(ssl);
+}

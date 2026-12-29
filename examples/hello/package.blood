@@ -1,0 +1,5 @@
+/// The smallest useful Akhal application.
+Package {
+    name: "hello"
+    deps: [Dep { name: "akhal", allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }]
+}

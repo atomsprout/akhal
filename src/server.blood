@@ -1,0 +1,328 @@
+/// The server: a supervisor, and one worker process per CPU with its own event loop.
+///
+/// Workers share nothing. A handler that traps ends its worker, which loses the connections that
+/// worker had; the supervisor starts another in its place.
+namespace akhal
+
+pub struct Options {
+    /// Address to listen on: every IPv4 address by default.
+    pub host: str = "0.0.0.0",
+    pub port: u16 = 8080,
+    /// Worker processes; 0 starts one for each CPU this process may use.
+    pub workers: u64 = 0,
+    /// Certificate chain and key files, both PEM. HTTPS is served when `tls_port` is not 0.
+    pub tls_port: u16 = 0,
+    pub cert: str = "",
+    pub key: str = "",
+    pub max_body: u64 = MAX_BODY,
+    pub backlog: i32 = 4096,
+    /// How long a connection may sit without a request, and how long one request may take to arrive.
+    pub idle_ms: u64 = 75_000,
+    pub request_ms: u64 = 30_000,
+}
+
+@derive(Show)
+pub enum ServeError {
+    Route(http.RouteConflict),
+    /// `host` is not an IP address.
+    Address,
+    Listen(std.sys.IoError),
+    /// The certificate or key could not be read, or they do not belong together.
+    Certificate,
+    /// The system refused an event queue or a process.
+    System,
+}
+
+priv const RECV_BYTES: u64 = 64 * 1024
+/// A buffer one large request grew past this is given back.
+priv const KEEP_BYTES: u64 = 1024 * 1024
+priv const CLEAR: u32 = 0
+priv const SEALED: u32 = 1
+priv const FIRST_CONN: u32 = 2
+/// Reads one connection gets before the others have their turn.
+priv const TURNS: u64 = 16
+
+priv struct Conn {
+    fd: i32 = -1,
+    /// The peer is done sending or gone; read until the stream says so.
+    hup: bool = false,
+    closing: bool = false,
+    /// `held` may have whole requests in it that are not answered yet.
+    paused: bool = false,
+    /// In `Worker.again`.
+    queued: bool = false,
+    /// The OpenSSL session, or 0.
+    ssl: u64 = 0,
+    /// When the connection opened or was last idle, or `held` got its first byte.
+    since: i64 = 0,
+    /// Unanswered request bytes: `held[0..have]`.
+    held: std.bytes.Bytes,
+    have: u64 = 0,
+    /// Response bytes the socket did not take, from `sent` on.
+    tx: std.bytes.Bytes,
+    sent: u64 = 0,
+}
+
+priv fn Conn.new(fd: i32, ssl: u64, now: i64) -> Conn {
+    Conn { fd, ssl, since: now, held: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new() }
+}
+
+@derive(Copy)
+priv struct Listeners { clear: i32, sealed: i32, tls: u64 }
+
+priv struct Worker<S> {
+    c: Ctx<S>,
+    ep: i32,
+    on: Listeners,
+    conns: Vec<Conn>,
+    free: Vec<u32>,
+    /// Connections that used up their turns with input left.
+    again: Vec<u32>,
+    now: i64,
+    max_body: u64,
+}
+
+priv fn Worker.drop_conn<S>(mut w: Worker<S>, id: u64, clean: bool) needs { Native } {
+    let fd: i32 = w.conns[id].fd
+    if fd < 0 { return }
+    if w.conns[id].ssl != 0 { Native.tls_close(w.conns[id].ssl, clean) }
+    let queued: bool = w.conns[id].queued
+    w.conns[id] = Conn.new(-1, 0, 0)
+    // A slot still in `again` is reused only after that list has let go of it.
+    if queued { w.conns[id].queued = true } else { w.free.push(id.to_u32()) }
+    Native.close(fd)
+}
+
+/// Takes waiting connections. False when the process is out of descriptors.
+priv fn Worker.accept_all<S>(mut w: Worker<S>, listener: i32, tls: u64) -> bool needs { Native } {
+    for _i in 0..256 {
+        let fd: i32 = Native.accept(listener)
+        if fd < 0 { return fd.to_i64() == AGAIN }
+        let ssl: u64 = if tls != 0 { Native.tls_open(tls, fd) } else { 0 }
+        if tls != 0 && ssl == 0 { Native.close(fd); continue }
+        let conn: Conn = Conn.new(fd, ssl, w.now)
+        let id: u32 = (try w.free.pop()).ok() ?? w.conns.len().to_u32()
+        if id.to_u64() == w.conns.len() { w.conns.push(move conn) } else { w.conns[id.to_u64()] = move conn }
+        if Native.epoll_add(w.ep, fd, id + FIRST_CONN, true) < 0 { w.drop_conn(id.to_u64(), false) }
+    }
+    true
+}
+
+priv fn put(fd: i32, ssl: u64, bytes: [u8]) -> i64 needs { Native } {
+    if ssl != 0 { Native.tls_write(ssl, bytes) } else { Native.send(fd, bytes) }
+}
+
+/// Sends what is queued on the connection. True once nothing is and the connection is still open.
+priv fn Worker.drain<S>(mut w: Worker<S>, id: u64) -> bool needs { Native } {
+    let len: u64 = w.conns[id].tx.len()
+    if len == 0 { return true }
+    while w.conns[id].sent < len {
+        let n: i64 = put(w.conns[id].fd, w.conns[id].ssl, w.conns[id].tx.view_range(w.conns[id].sent, len))
+        if n == AGAIN { return false }
+        if n < 0 { w.drop_conn(id, false); return false }
+        w.conns[id].sent += n.to_u64()
+    }
+    w.conns[id].tx = std.bytes.Bytes.new()
+    w.conns[id].sent = 0
+    w.conns[id].since = w.now
+    if w.conns[id].closing { w.drop_conn(id, true); return false }
+    true
+}
+
+/// Sends the responses in `c.out`, and queues what the socket does not take. True as `drain`.
+priv fn Worker.flush<S>(mut w: Worker<S>, id: u64) -> bool needs { Native } {
+    let len: u64 = w.c.out.len()
+    let at: u64 = 0
+    while at < len {
+        let n: i64 = put(w.conns[id].fd, w.conns[id].ssl, w.c.out.view_range(at, len))
+        if n == AGAIN { break }
+        if n < 0 { w.c.out.clear(); w.drop_conn(id, false); return false }
+        at += n.to_u64()
+    }
+    if at < len {
+        w.conns[id].tx.push_bytes(w.c.out.view_range(at, len))
+        w.conns[id].since = w.now
+    }
+    if w.c.out.cap() > KEEP_BYTES { w.c.out = std.bytes.Bytes.new() } else { w.c.out.clear() }
+    if at < len { return false }
+    if w.conns[id].closing { w.drop_conn(id, true); return false }
+    true
+}
+
+/// Reads, answers and sends until the socket has nothing more or takes nothing more. Events are
+/// edge-triggered, so stopping any earlier means asking for another turn in `again`.
+priv fn Worker.ready<S>(mut w: Worker<S>, id: u64) needs { Native } {
+    if !w.drain(id) { return }
+    for _turn in 0..TURNS {
+        // An idle connection owns no buffer: it reads into the worker's.
+        let own: bool = w.conns[id].have > 0
+        if own { std.mem.swap(mut w.c.rx, mut w.conns[id].held) }
+        let have: u64 = w.conns[id].have
+        let drained: bool = false
+        if !w.conns[id].paused {
+            if w.c.rx.len() - have < RECV_BYTES / 4 { w.c.rx.resize(std.num.max(RECV_BYTES, w.c.rx.len() * 2), 0) }
+            let room: u64 = w.c.rx.len()
+            let ssl: u64 = w.conns[id].ssl
+            let n: i64 = if ssl != 0 { Native.tls_read(ssl, mut w.c.rx.slice_mut(have, room)) }
+                else { Native.recv(w.conns[id].fd, mut w.c.rx.slice_mut(have, room)) }
+            if n <= 0 {
+                if own { std.mem.swap(mut w.c.rx, mut w.conns[id].held) }
+                if n != AGAIN { w.drop_conn(id, n == 0) }
+                return
+            }
+            have += n.to_u64()
+            // A short read emptied the socket, unless the end of the stream is behind it or
+            // OpenSSL has more in hand.
+            drained = ssl == 0 && have < room && !w.conns[id].hup
+        }
+        let fed: Fed = feed(mut w.c, have, w.max_body)
+        w.conns[id].paused = fed.after is .Paused
+        if fed.after is .Close { w.conns[id].closing = true }
+        let left: u64 = have - fed.used
+        if left == 0 {
+            if own { std.mem.swap(mut w.c.rx, mut w.conns[id].held); w.conns[id].held = std.bytes.Bytes.new() }
+            w.conns[id].since = w.now
+        } else if own {
+            if fed.used > 0 { w.c.rx.copy_within(0, fed.used, left); w.conns[id].since = w.now }
+            std.mem.swap(mut w.c.rx, mut w.conns[id].held)
+        } else {
+            let keep: std.bytes.Bytes = std.bytes.Bytes.with_capacity(left)
+            keep.push_bytes(w.c.rx.view_range(fed.used, have))
+            w.conns[id].held = move keep
+            w.conns[id].since = w.now
+        }
+        w.conns[id].have = left
+        if !w.flush(id) { return }
+        if drained && !w.conns[id].paused { return }
+    }
+    if !w.conns[id].queued { w.conns[id].queued = true; w.again.push(id.to_u32()) }
+}
+
+/// Closes connections that have waited too long, for a request, for the rest of one, or for the
+/// peer to read.
+priv fn Worker.sweep<S>(mut w: Worker<S>, idle_ms: i64, request_ms: i64) needs { Native } {
+    for id in 0..w.conns.len() {
+        if w.conns[id].fd < 0 { continue }
+        let limit: i64 = if w.conns[id].have > 0 || !w.conns[id].tx.is_empty() { request_ms } else { idle_ms }
+        if w.now - w.conns[id].since > limit { w.drop_conn(id, false) }
+    }
+}
+
+/// One worker, until its process is told to stop.
+priv fn work<S>(move c: Ctx<S>, on: Listeners, o: Options) needs { Native } {
+    let ep: i32 = Native.epoll_new()
+    if ep < 0 { return }
+    let w: Worker<S> = Worker {
+        c, ep, on, conns: [], free: [], again: [], now: Native.now_ms(), max_body: o.max_body,
+    }
+    w.c.rx = std.bytes.Bytes.zeroed(RECV_BYTES)
+    let _ = Native.epoll_add(ep, on.clear, CLEAR, false)
+    if on.tls != 0 { let _ = Native.epoll_add(ep, on.sealed, SEALED, false) }
+    let accepting: bool = true
+    let second: i64 = 0
+    let events: Vec<u32> = Vec.filled(512, 0)
+    while !Native.stopping() {
+        let n: i32 = Native.epoll_wait(ep, mut events, if w.again.is_empty() { 1000 } else { 0 })
+        if n < 0 { return }
+        w.now = Native.now_ms()
+        let wall: i64 = Native.unix_seconds()
+        if wall != second {
+            second = wall
+            w.c.date = date_line(wall)
+            w.sweep(o.idle_ms.to_i64(), o.request_ms.to_i64())
+            if !accepting {
+                accepting = true
+                let _ = Native.epoll_add(ep, on.clear, CLEAR, false)
+                if on.tls != 0 { let _ = Native.epoll_add(ep, on.sealed, SEALED, false) }
+            }
+        }
+        for i in 0..n.to_u64() {
+            let token: u32 = events[i] & 0x7fff_ffff
+            if token >= FIRST_CONN {
+                let id: u64 = (token - FIRST_CONN).to_u64()
+                // Closed earlier in this batch.
+                if w.conns[id].fd < 0 { continue }
+                if events[i] & HUNG_UP != 0 { w.conns[id].hup = true }
+                w.ready(id)
+            } else {
+                let ok: bool = if token == CLEAR { w.accept_all(on.clear, 0) } else { w.accept_all(on.sealed, on.tls) }
+                if !ok && accepting {
+                    // Out of descriptors: leave the queue alone until the next second.
+                    accepting = false
+                    Native.epoll_del(ep, on.clear)
+                    if on.tls != 0 { Native.epoll_del(ep, on.sealed) }
+                }
+            }
+        }
+        if !w.again.is_empty() {
+            let turn: Vec<u32> = std.mem.replace(mut w.again, [])
+            for id in turn {
+                let i: u64 = id.to_u64()
+                w.conns[i].queued = false
+                if w.conns[i].fd < 0 { w.free.push(id) } else { w.ready(i) }
+            }
+        }
+    }
+}
+
+priv fn date_line(unix: i64) -> [u8; 37] { http.date_header(std.time.Timestamp { ns: unix * 1_000_000_000 }) }
+
+priv fn listener(host: str, port: u16, backlog: i32) -> i32 needs { Native, std.sys.Net } fails { ServeError } {
+    let at: std.sys.SocketAddr = try { std.sys.SocketAddr.parse_ip(host, port)? } catch { std.Malformed { .. } => fail .Address }
+    try {
+        let fd: std.os.Fd = std.sys.Net.listen(at, std.sys.ListenOptions { reuse_port: true, backlog })?
+        try { std.sys.Net.set_nonblocking(fd, true)? } catch { e => { std.sys.Net.close_quiet(move fd); fail e } }
+        let raw: i32 = std.os.into_raw(move fd)
+        Native.listener_options(raw)
+        raw
+    } catch { e => fail .Listen(e) }
+}
+
+/// Serves `routes` until the process gets SIGTERM or SIGINT. Every worker starts with its own copy
+/// of `state`.
+pub fn serve<S>(move state: S, r: Routes<S>, o: Options = Options {}) needs { Native, std.sys.Net } fails { ServeError } {
+    let c: Ctx<S> = try { build(move state, r)? } catch { e => fail .Route(e) }
+    Native.supervise_begin()
+    let tls: u64 = 0
+    if o.tls_port != 0 {
+        provide { std.mem.Arena } {
+            try {
+                tls = Native.tls_new(std.ffi.CStr.from_str(o.cert)?, std.ffi.CStr.from_str(o.key)?)
+            } catch { std.Malformed { .. } => fail .Certificate }
+        }
+        if tls == 0 { fail .Certificate }
+    }
+    let count: u64 = if o.workers == 0 { Native.cpus().to_u64() } else { o.workers }
+    // The supervisor keeps every listener open, so a connection that arrives while a worker is
+    // being replaced waits for the new one.
+    let on: Vec<Listeners> = []
+    for _i in 0..count {
+        on.push(Listeners {
+            clear: listener(o.host, o.port, o.backlog)?,
+            sealed: if tls != 0 { listener(o.host, o.tls_port, o.backlog)? } else { -1 },
+            tls,
+        })
+    }
+    let pin: bool = count == Native.cpus().to_u64()
+    let pids: Vec<i32> = Vec.filled(count, 0)
+    for i in 0..count {
+        let pid: i32 = Native.fork(if pin { i.to_i32() } else { -1 })
+        if pid == 0 { work(move c, on[i], o); Native.exit(0); return }
+        if pid < 0 { fail .System }
+        pids[i] = pid
+    }
+    while !Native.stopping() {
+        let gone: i32 = Native.wait_child()
+        if gone <= 0 { continue }
+        for i in 0..count {
+            if pids[i] != gone || Native.stopping() { continue }
+            // A worker that cannot start must not take the machine with it.
+            Native.sleep_ms(100)
+            let pid: i32 = Native.fork(if pin { i.to_i32() } else { -1 })
+            if pid == 0 { work(move c, on[i], o); Native.exit(0); return }
+            pids[i] = pid
+        }
+    }
+    for pid in pids { Native.terminate(pid) }
+    while Native.wait_child() > 0 {}
+}

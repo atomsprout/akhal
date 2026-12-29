@@ -1,0 +1,114 @@
+/// Routes, and the application they add up to.
+namespace akhal
+
+priv struct Entry<S> { method: http.Method, path: str, chain: Vec<fn(mut Ctx<S>)> }
+
+/// Routes and middleware that belong together. Mount them under a prefix with `Routes.mount`.
+pub struct Routes<S> {
+    priv layers: Vec<fn(mut Ctx<S>)>,
+    priv entries: Vec<Entry<S>>,
+}
+
+pub fn routes<S>() -> Routes<S> { Routes { layers: [], entries: [] } }
+
+/// Adds middleware for the routes registered after it, in order.
+pub fn Routes.wrap<S>(mut r: Routes<S>, layer: fn(mut Ctx<S>)) { r.layers.push(layer) }
+
+/// Registers `handler`. A path segment `{name}` is a parameter, and a last one `*name` takes the
+/// rest of the path. A route for GET also answers HEAD.
+pub fn Routes.on<S>(mut r: Routes<S>, method: http.Method, path: str, handler: fn(mut Ctx<S>)) {
+    let chain: Vec<fn(mut Ctx<S>)> = r.layers.clone()
+    chain.push(handler)
+    r.entries.push(Entry { method, path: path.clone(), chain })
+}
+
+pub fn Routes.get<S>(mut r: Routes<S>, path: str, handler: fn(mut Ctx<S>)) { r.on(.Get, path, handler) }
+pub fn Routes.post<S>(mut r: Routes<S>, path: str, handler: fn(mut Ctx<S>)) { r.on(.Post, path, handler) }
+pub fn Routes.put<S>(mut r: Routes<S>, path: str, handler: fn(mut Ctx<S>)) { r.on(.Put, path, handler) }
+pub fn Routes.patch<S>(mut r: Routes<S>, path: str, handler: fn(mut Ctx<S>)) { r.on(.Patch, path, handler) }
+pub fn Routes.delete<S>(mut r: Routes<S>, path: str, handler: fn(mut Ctx<S>)) { r.on(.Delete, path, handler) }
+
+/// Adds every route of `inner` under `prefix`, behind the middleware `r` has so far.
+pub fn Routes.mount<S>(mut r: Routes<S>, prefix: str, inner: Routes<S>) {
+    for e in inner.entries {
+        let chain: Vec<fn(mut Ctx<S>)> = r.layers.clone()
+        for f in e.chain { chain.push(f) }
+        let path: str = if e.path == "/" { prefix.clone() } else { "$prefix${e.path}" }
+        r.entries.push(Entry { method: e.method, path, chain })
+    }
+}
+
+/// What a worker looks routes up in.
+priv struct Table<S> {
+    router: http.Router,
+    /// Every route's handlers, back to back; route `i` owns `chain[starts[i]..starts[i + 1]]`. The
+    /// entry after the last route holds the middleware alone, for requests no route matches.
+    chain: Vec<fn(mut Ctx<S>)>,
+    starts: Vec<u64>,
+    names: Vec<Vec<str>>,
+}
+
+priv fn param_names(path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in path.split("/") {
+        if part.starts_with("*") {
+            let name: str = part[1..part.len()]
+            out.push(name.clone())
+        } else if part.contains("{") {
+            // A segment may have fixed text around its parameter, as `{id}.json` does.
+            let from: u64 = part.find("{") ?? 0
+            let to: u64 = part.find("}") ?? part.len()
+            let name: str = part[from + 1..to]
+            out.push(name.clone())
+        }
+    }
+    out
+}
+
+priv fn Table.build<S>(r: Routes<S>) -> Table<S> fails { http.RouteConflict } {
+    let b: http.RouterBuilder = http.RouterBuilder.new()
+    let chain: Vec<fn(mut Ctx<S>)> = []
+    let starts: Vec<u64> = [0]
+    let names: Vec<Vec<str>> = []
+    for i in 0..r.entries.len() {
+        let e: view Entry<S> = r.entries[i]
+        b.add(e.method, e.path, i.to_u32())?
+        for f in e.chain { chain.push(f) }
+        starts.push(chain.len())
+        names.push(param_names(e.path))
+    }
+    for f in r.layers { chain.push(f) }
+    starts.push(chain.len())
+    names.push([])
+    Table { router: b.compile()?, chain, starts, names }
+}
+
+/// An application ready to take requests: routes compiled, state in place.
+pub fn build<S>(move state: S, r: Routes<S>) -> Ctx<S> fails { http.RouteConflict } {
+    Ctx {
+        state,
+        table: Table.build(r)?,
+        rx: std.bytes.Bytes.new(),
+        base: 0, end: 0,
+        head: NO_HEAD,
+        body_from: 0, body_to: 0,
+        chunked: std.bytes.Bytes.new(),
+        route: 0,
+        params: [http.ParamSpan { off: 0, len: 0 }; 16],
+        param_count: 0,
+        step: 0, stop: 0,
+        code: 200,
+        kind: "",
+        fields: std.bytes.Bytes.new(),
+        out_body: std.bytes.Bytes.new(),
+        close: false,
+        out: std.bytes.Bytes.new(),
+        date: http.date_header(std.time.Timestamp { ns: 0 }),
+    }
+}
+
+priv const NO_HEAD: http.RequestHead = http.RequestHead {
+    method: .Get, target: std.bytes.Span { off: 0, len: 0 }, path_len: 0, minor: 1,
+    headers: std.bytes.Span { off: 0, len: 0 }, header_count: 0, content_length: 0,
+    chunked: false, keep_alive: true,
+}

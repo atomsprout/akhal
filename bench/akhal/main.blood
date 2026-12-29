@@ -1,0 +1,55 @@
+/// Same endpoints as `bench/ntex` and `bench/gin`. Set PORT, WORKERS, and TLS_PORT with CERT and KEY.
+namespace bench
+
+struct Nothing {}
+
+@derive(std.Json)
+struct Item { id: u64, name: str, price: u64, active: bool, tags: Vec<str> }
+
+@derive(std.Json)
+struct Items { items: Vec<Item>, count: u64 }
+
+/// `GET` or `POST /baseline11?a=1&b=2`: a + b, plus the number in the body.
+fn sum(mut c: akhal.Ctx<Nothing>) {
+    let body: Option<i64> = if c.method() is .Post { akhal.parse_i64(c.body()) } else { .Some(0) }
+    if c.query_i64("a") is .Some(a) {
+        if c.query_i64("b") is .Some(b) {
+            if body is .Some(n) { c.number(200, a + b + n); return }
+        }
+    }
+    c.text(400, "bad number\n")
+}
+
+fn items(mut c: akhal.Ctx<Nothing>) {
+    let count: u64 = std.num.min(std.num.max(c.param_i64("count") ?? 0, 0), 100).to_u64()
+    let list: Vec<Item> = Vec.with_capacity(count)
+    for i in 0..count {
+        list.push(Item { id: i, name: "item $i", price: i * 3, active: i % 2 == 0, tags: ["red", "fast"] })
+    }
+    c.send(200, Items { items: list, count })
+}
+
+fn layer(mut c: akhal.Ctx<Nothing>) {
+    c.next()
+    c.set("Server", "bench")
+}
+
+fn env(name: str) -> u64 needs { std.sys.Env } { std.num.parse_u64(std.sys.Env.var(name) ?? "0") ?? 0 }
+
+pub fn main() -> u8 {
+    let r: akhal.Routes<Nothing> = akhal.routes()
+    r.wrap(layer)
+    r.get("/baseline11", sum)
+    r.post("/baseline11", sum)
+    r.get("/json/{count}", items)
+    provide { std.sys.Host, akhal.Native } {
+        let o: akhal.Options = akhal.Options {
+            port: env("PORT").to_u16(),
+            workers: env("WORKERS"),
+            tls_port: env("TLS_PORT").to_u16(),
+            cert: std.sys.Env.var("CERT") ?? "",
+            key: std.sys.Env.var("KEY") ?? "",
+        }
+        try { akhal.serve(Nothing {}, r, o)?; 0 } catch { e => { std.sys.Stdio.eprintln("bench: $e"); 1 } }
+    }
+}
