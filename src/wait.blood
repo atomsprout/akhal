@@ -1,0 +1,161 @@
+/// Requests that wait without holding up their worker.
+///
+/// A waiting request leaves the worker's `Ctx`: its bytes stay at the front of its connection's
+/// buffer, and the rest is kept in a `Parked` until the time comes.
+namespace akhal
+
+/// The longest wait, one day.
+priv const MAX_WAIT_MS: u64 = 86_400_000
+priv const NO_CONN: u32 = 0xffff_ffff
+
+/// Runs `then` after `ms` milliseconds, on the same request, and answers with what it sets. The
+/// worker serves other requests meanwhile. Call it as the last thing in a handler: what the
+/// handler has set as body is dropped, status and headers are kept, and code after `c.next()` in
+/// middleware runs before the wait and not after it.
+pub fn Ctx.after<S>(mut c: Ctx<S>, ms: u64, then: fn(mut Ctx<S>)) {
+    c.wait_ms = std.num.min(ms, MAX_WAIT_MS)
+    c.then = .Some(then)
+}
+
+priv struct Parked<S> {
+    /// `NO_CONN` once the connection has closed.
+    conn: u32,
+    then: fn(mut Ctx<S>),
+    head: http.RequestHead,
+    end: u64,
+    body_from: u64,
+    body_to: u64,
+    chunked: std.bytes.Bytes,
+    route: u64,
+    params: [http.ParamSpan; 16],
+    param_count: u64,
+    code: u16,
+    fields: std.bytes.Bytes,
+    close: bool,
+    squeeze: bool,
+    encoded: bool,
+}
+
+@derive(Copy)
+priv struct Timer { at: i64, slot: u32 }
+
+/// A binary heap with the earliest timer first.
+priv fn timer_push(mut heap: Vec<Timer>, t: Timer) {
+    heap.push(t)
+    let i: u64 = heap.len() - 1
+    while i > 0 {
+        let up: u64 = (i - 1) / 2
+        if heap[up].at <= t.at { break }
+        heap[i] = heap[up]
+        i = up
+    }
+    heap[i] = t
+}
+
+/// Removes the earliest timer of a heap that is not empty.
+priv fn timer_pop(mut heap: Vec<Timer>) -> Timer {
+    let first: Timer = heap[0]
+    let last: Timer = heap[heap.len() - 1]
+    heap.truncate(heap.len() - 1)
+    let n: u64 = heap.len()
+    if n == 0 { return first }
+    let i: u64 = 0
+    loop {
+        let kid: u64 = 2 * i + 1
+        if kid >= n { break }
+        if kid + 1 < n && heap[kid + 1].at < heap[kid].at { kid += 1 }
+        if last.at <= heap[kid].at { break }
+        heap[i] = heap[kid]
+        i = kid
+    }
+    heap[i] = last
+    first
+}
+
+/// Sets aside the request in `c`, whose bytes are at the front of the connection's `held`.
+priv fn park<S>(mut w: Worker<S>, id: u64) {
+    if w.c.then is .Some(then) {
+        let p: Parked<S> = Parked {
+            conn: id.to_u32(), then, head: w.c.head,
+            end: w.c.end - w.c.base, body_from: w.c.body_from - w.c.base, body_to: w.c.body_to - w.c.base,
+            chunked: std.mem.replace(mut w.c.chunked, std.bytes.Bytes.new()),
+            route: w.c.route, params: w.c.params, param_count: w.c.param_count,
+            code: w.c.code, fields: std.mem.replace(mut w.c.fields, std.bytes.Bytes.new()),
+            close: w.c.close, squeeze: w.c.squeeze, encoded: w.c.encoded,
+        }
+        let slot: u32 = (try w.parked_free.pop()).ok() ?? w.parked.len().to_u32()
+        if slot.to_u64() == w.parked.len() { w.parked.push(move p) } else { w.parked[slot.to_u64()] = move p }
+        w.conns[id].parked = slot + 1
+        timer_push(mut w.timers, Timer { at: w.us + w.c.wait_ms.to_i64() * 1000, slot })
+    }
+    w.c.then = .None
+}
+
+/// Forgets the request a closing connection had waiting. Its timer still runs, and frees the slot.
+priv fn unpark<S>(mut w: Worker<S>, id: u64) {
+    if w.conns[id].parked != 0 { w.parked[(w.conns[id].parked - 1).to_u64()].conn = NO_CONN }
+    w.conns[id].parked = 0
+    w.conns[id].due = false
+}
+
+/// Answers the waiting request of `id` into `c.out`. False when it chose to wait again.
+priv fn resume<S>(mut w: Worker<S>, id: u64) -> bool needs { Native } {
+    let slot: u64 = (w.conns[id].parked - 1).to_u64()
+    w.conns[id].parked = 0
+    w.conns[id].due = false
+    std.mem.swap(mut w.c.rx, mut w.conns[id].held)
+    reset(mut w.c)
+    std.mem.swap(mut w.c.chunked, mut w.parked[slot].chunked)
+    std.mem.swap(mut w.c.fields, mut w.parked[slot].fields)
+    w.c.base = 0
+    w.c.end = w.parked[slot].end
+    w.c.body_from = w.parked[slot].body_from
+    w.c.body_to = w.parked[slot].body_to
+    w.c.head = w.parked[slot].head
+    w.c.route = w.parked[slot].route
+    w.c.params = w.parked[slot].params
+    w.c.param_count = w.parked[slot].param_count
+    w.c.code = w.parked[slot].code
+    w.c.close = w.parked[slot].close
+    w.c.squeeze = w.parked[slot].squeeze
+    w.c.encoded = w.parked[slot].encoded
+    // Nothing is left of the chain.
+    w.c.step = w.c.stop
+    let then: fn(mut Ctx<S>) = w.parked[slot].then
+    w.parked_free.push(slot.to_u32())
+    then(mut w.c)
+    if w.c.then is .Some(_) {
+        std.mem.swap(mut w.c.rx, mut w.conns[id].held)
+        park(mut w, id)
+        return false
+    }
+    write_response(mut w.c)
+    let left: u64 = w.conns[id].have - w.c.end
+    if left > 0 { w.c.rx.copy_within(0, w.c.end, left) }
+    std.mem.swap(mut w.c.rx, mut w.conns[id].held)
+    if left == 0 { w.conns[id].held = std.bytes.Bytes.new() }
+    w.conns[id].have = left
+    w.conns[id].paused = left > 0
+    w.conns[id].closing = w.c.close
+    w.conns[id].since = w.now
+    true
+}
+
+/// Continues every request whose time has come.
+priv fn run_timers<S>(mut w: Worker<S>) needs { Native } {
+    while !w.timers.is_empty() && w.timers[0].at <= w.us {
+        let slot: u32 = timer_pop(mut w.timers).slot
+        let conn: u32 = w.parked[slot.to_u64()].conn
+        if conn == NO_CONN { w.parked_free.push(slot); continue }
+        let id: u64 = conn.to_u64()
+        // Responses to earlier requests on the connection go first.
+        if w.conns[id].sending || !w.conns[id].tx.is_empty() { w.conns[id].due = true } else { wake(mut w, id) }
+    }
+}
+
+/// Microseconds the worker may sleep.
+priv fn nap<S>(w: Worker<S>) -> i64 needs { Native } {
+    if !w.again.is_empty() { return 0 }
+    if w.timers.is_empty() { return 1_000_000 }
+    std.num.min(std.num.max(w.timers[0].at - Native.now_us(), 0), 1_000_000)
+}

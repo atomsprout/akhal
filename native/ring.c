@@ -115,9 +115,9 @@ void akhal_ring_close(uint64_t ring, int32_t fd, uint32_t id, bool receiving, bo
 
 // Submits everything and waits for events. Each takes two words of `out`: `user_data`, then the
 // flags above the result. Returns the number of events, or -1 when the ring is broken.
-int32_t akhal_ring_wait(uint64_t ring, uint64_t *out, size_t cap, int32_t timeout_ms) {
+int32_t akhal_ring_wait(uint64_t ring, uint64_t *out, size_t cap, int64_t timeout_us) {
     struct ring *r = (struct ring *)(uintptr_t)ring;
-    struct __kernel_timespec ts = {.tv_sec = timeout_ms / 1000, .tv_nsec = (long long)(timeout_ms % 1000) * 1000000};
+    struct __kernel_timespec ts = {.tv_sec = timeout_us / 1000000, .tv_nsec = timeout_us % 1000000 * 1000};
     struct io_uring_cqe *cqes[BATCH];
     int e = io_uring_submit_and_wait_timeout(&r->io, cqes, 1, &ts, NULL);
     if (e < 0 && e != -ETIME && e != -EINTR && e != -EAGAIN && e != -EBUSY) return -1;

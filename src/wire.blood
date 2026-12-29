@@ -13,6 +13,8 @@ priv enum After {
     More,
     /// Whole requests may be left; send what is queued first.
     Paused,
+    /// The request at `used` waits for a timer.
+    Parked,
     /// Send what is queued, then close.
     Close,
 }
@@ -21,7 +23,7 @@ priv enum After {
 priv struct Fed { used: u64, after: After }
 
 /// Answers the requests in `c.rx[0..have]` into `c.out`.
-priv fn feed<S>(mut c: Ctx<S>, have: u64, max_body: u64) -> Fed {
+priv fn feed<S>(mut c: Ctx<S>, have: u64, max_body: u64) -> Fed needs { Native } {
     let at: u64 = 0
     while at < have {
         if c.out.len() >= MAX_QUEUED { return Fed { used: at, after: .Paused } }
@@ -57,6 +59,7 @@ priv fn feed<S>(mut c: Ctx<S>, have: u64, max_body: u64) -> Fed {
                 c.body_to = stop
                 c.head = head
                 answer(mut c)
+                if c.then is .Some(_) { return Fed { used: at, after: .Parked } }
                 at = stop
                 if c.close { return Fed { used: have, after: .Close } }
             },
@@ -70,7 +73,7 @@ priv fn expect<S>(mut c: Ctx<S>, head: http.RequestHead, none_yet: bool) {
     if head.expect_continue && none_yet { c.out.push_str("HTTP/1.1 100 Continue\r\n\r\n") }
 }
 
-priv fn refuse<S>(mut c: Ctx<S>, status: u16) {
+priv fn refuse<S>(mut c: Ctx<S>, status: u16) needs { Native } {
     reset(mut c)
     c.head = NO_HEAD
     c.close = true
@@ -84,9 +87,11 @@ priv fn reset<S>(mut c: Ctx<S>) {
     c.fields.clear()
     c.out_body.clear()
     c.param_count = 0
+    c.squeeze = false
+    c.encoded = false
 }
 
-priv fn answer<S>(mut c: Ctx<S>) {
+priv fn answer<S>(mut c: Ctx<S>) needs { Native } {
     reset(mut c)
     c.close = !c.head.keep_alive
     let from: u64 = c.head.target.off.to_u64()
@@ -109,10 +114,11 @@ priv fn answer<S>(mut c: Ctx<S>) {
     c.step = c.table.starts[c.route]
     c.stop = c.table.starts[c.route + 1]
     c.next()
-    write_response(mut c)
+    if c.then is .None { write_response(mut c) }
 }
 
-priv fn write_response<S>(mut c: Ctx<S>) {
+priv fn write_response<S>(mut c: Ctx<S>) needs { Native } {
+    if c.squeeze { squeeze_body(mut c) }
     let line: str = http.status_line(c.code)
     if line.is_empty() || c.code < 200 {
         // A status without a reason phrase is legal, one outside 200..=599 is a bug in the handler.
@@ -142,11 +148,19 @@ priv fn write_response<S>(mut c: Ctx<S>) {
     if !bare && !(c.head.method is .Head) { c.out.push_bytes(c.out_body) }
 }
 
-/// Answers the raw requests in `wire` and returns the raw responses, without a socket. For tests.
-pub fn Ctx.exchange<S>(mut c: Ctx<S>, wire: str) -> str {
+/// Answers the raw requests in `wire` and returns the raw responses, without a socket and without
+/// spending the time `after` asks for. For tests.
+pub fn Ctx.exchange<S>(mut c: Ctx<S>, wire: str) -> str needs { Native } {
     c.rx.clear()
     c.rx.push_str(wire)
     c.out.clear()
-    let _ = feed(mut c, c.rx.len(), MAX_BODY)
+    loop {
+        let fed: Fed = feed(mut c, c.rx.len(), MAX_BODY)
+        if !(fed.after is .Parked) { break }
+        while c.then is .Some(then) { c.then = .None; c.out_body.clear(); then(mut c) }
+        write_response(mut c)
+        if c.close { break }
+        c.rx.consume(c.end)
+    }
     std.text.from_utf8_lossy(c.out)
 }

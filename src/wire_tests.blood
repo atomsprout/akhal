@@ -16,6 +16,18 @@ priv fn echo(mut c: Ctx<Log>) { let b: Vec<u8> = c.body().to_vec(); c.bytes(200,
 priv fn split(mut c: Ctx<Log>) { c.set("X-A", "1\r\nX-B: 2"); c.set("Content-Length", "9"); c.text(200, "ok") }
 priv fn rest(mut c: Ctx<Log>) { let p: str = c.param("path") ?? "?"; c.text(200, p) }
 
+priv fn long_text(mut c: Ctx<Log>) { c.text(200, "the same words again and again, ".repeat(40)) }
+priv fn later(mut c: Ctx<Log>) {
+    c.state.seen.push("L")
+    c.set("X-Early", "1")
+    c.after((c.param_i64("ms") ?? 0).to_u64(), later_done)
+}
+priv fn later_done(mut c: Ctx<Log>) {
+    c.state.seen.push("D")
+    let b: str = "${c.param("ms") ?? "?"} ${std.text.from_utf8_lossy(c.body())}"
+    c.text(200, b)
+}
+
 priv fn demo() -> Ctx<Log> fails { http.RouteConflict } {
     let r: Routes<Log> = routes()
     r.get("/early", ok)
@@ -27,6 +39,10 @@ priv fn demo() -> Ctx<Log> fails { http.RouteConflict } {
     r.get("/split", split)
     r.get("/doc/{id}.json", who)
     r.get("/files/*path", rest)
+    r.post("/later/{ms}", later)
+    r.get("/plain", long_text)
+    r.wrap(compress)
+    r.get("/long", long_text)
     let inner: Routes<Log> = routes()
     inner.wrap(stop_here)
     inner.get("/secret", ok)
@@ -41,125 +57,207 @@ priv fn body_of(reply: str) -> str {
 }
 
 test "a request gets a complete response" {
-    let c: Ctx<Log> = demo()?
-    assert c.exchange(get("/early")) == "HTTP/1.1 200 OK\r\nDate: Thu, 01 Jan 1970 00:00:00 GMT\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 2\r\n\r\nok"
+    provide { Native } {
+        let c: Ctx<Log> = demo()?
+        assert c.exchange(get("/early")) == "HTTP/1.1 200 OK\r\nDate: Thu, 01 Jan 1970 00:00:00 GMT\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 2\r\n\r\nok"
+    }
 }
 
 test "middleware wraps the routes after it, in order" {
-    let c: Ctx<Log> = demo()?
-    let _ = c.exchange(get("/early"))
-    assert c.state.seen == "h"
-    assert c.exchange(get("/ok")).contains("X-Status: 200\r\n")
-    assert c.state.seen == "h(h)"
+    provide { Native } {
+        let c: Ctx<Log> = demo()?
+        let _ = c.exchange(get("/early"))
+        assert c.state.seen == "h"
+        assert c.exchange(get("/ok")).contains("X-Status: 200\r\n")
+        assert c.state.seen == "h(h)"
+    }
 }
 
 test "middleware that does not call next answers alone" {
-    let c: Ctx<Log> = demo()?
-    let reply: str = c.exchange(get("/admin/secret"))
-    assert reply.starts_with("HTTP/1.1 401 ")
-    assert reply.contains("X-Status: 401\r\n")
-    assert c.state.seen == "()"
+    provide { Native } {
+        let c: Ctx<Log> = demo()?
+        let reply: str = c.exchange(get("/admin/secret"))
+        assert reply.starts_with("HTTP/1.1 401 ")
+        assert reply.contains("X-Status: 401\r\n")
+        assert c.state.seen == "()"
+    }
 }
 
 test "path parameters are decoded" {
-    let c: Ctx<Log> = demo()?
-    assert body_of(c.exchange(get("/users/ada%20l"))) == "ada l"
-    assert body_of(c.exchange(get("/users/a+b"))) == "a+b"
-    assert body_of(c.exchange(get("/users/%ff"))) == "?"
-    assert body_of(c.exchange(get("/files/a/b.txt"))) == "a/b.txt"
-    assert body_of(c.exchange(get("/doc/7.json"))) == "7"
+    provide { Native } {
+        let c: Ctx<Log> = demo()?
+        assert body_of(c.exchange(get("/users/ada%20l"))) == "ada l"
+        assert body_of(c.exchange(get("/users/a+b"))) == "a+b"
+        assert body_of(c.exchange(get("/users/%ff"))) == "?"
+        assert body_of(c.exchange(get("/files/a/b.txt"))) == "a/b.txt"
+        assert body_of(c.exchange(get("/doc/7.json"))) == "7"
+    }
 }
 
 test "query parameters are decoded" {
-    let c: Ctx<Log> = demo()?
-    assert body_of(c.exchange(get("/find?x=1&q=a+b%26c"))) == "a b&c"
-    assert body_of(c.exchange(get("/find?q"))) == ""
-    assert body_of(c.exchange(get("/find?qq=1"))) == "none"
-    assert body_of(c.exchange(get("/find"))) == "none"
+    provide { Native } {
+        let c: Ctx<Log> = demo()?
+        assert body_of(c.exchange(get("/find?x=1&q=a+b%26c"))) == "a b&c"
+        assert body_of(c.exchange(get("/find?q"))) == ""
+        assert body_of(c.exchange(get("/find?qq=1"))) == "none"
+        assert body_of(c.exchange(get("/find"))) == "none"
+    }
 }
 
 test "a missing route and a wrong method run the middleware too" {
-    let c: Ctx<Log> = demo()?
-    let missing: str = c.exchange(get("/nope"))
-    assert missing.starts_with("HTTP/1.1 404 ") && missing.contains("X-Status: 404\r\n")
-    let wrong: str = c.exchange(get("/echo"))
-    assert wrong.starts_with("HTTP/1.1 405 ") && wrong.contains("Allow: ") && wrong.contains("POST")
+    provide { Native } {
+        let c: Ctx<Log> = demo()?
+        let missing: str = c.exchange(get("/nope"))
+        assert missing.starts_with("HTTP/1.1 404 ") && missing.contains("X-Status: 404\r\n")
+        let wrong: str = c.exchange(get("/echo"))
+        assert wrong.starts_with("HTTP/1.1 405 ") && wrong.contains("Allow: ") && wrong.contains("POST")
+    }
 }
 
 test "HEAD has the length and no body" {
-    let c: Ctx<Log> = demo()?
-    let reply: str = c.exchange("HEAD /ok HTTP/1.1\r\nHost: a\r\n\r\n")
-    assert reply.contains("Content-Length: 2\r\n") && reply.ends_with("\r\n\r\n")
+    provide { Native } {
+        let c: Ctx<Log> = demo()?
+        let reply: str = c.exchange("HEAD /ok HTTP/1.1\r\nHost: a\r\n\r\n")
+        assert reply.contains("Content-Length: 2\r\n") && reply.ends_with("\r\n\r\n")
+    }
 }
 
 test "bodies arrive by length and in chunks" {
-    let c: Ctx<Log> = demo()?
-    assert body_of(c.exchange("POST /echo HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\n\r\nhello")) == "hello"
-    assert body_of(c.exchange("POST /echo HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n2\r\nde\r\n0\r\n\r\n")) == "abcde"
+    provide { Native } {
+        let c: Ctx<Log> = demo()?
+        assert body_of(c.exchange("POST /echo HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\n\r\nhello")) == "hello"
+        assert body_of(c.exchange("POST /echo HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n2\r\nde\r\n0\r\n\r\n")) == "abcde"
+    }
 }
 
 test "an unfinished request gets no response" {
-    let c: Ctx<Log> = demo()?
-    assert c.exchange("GET /ok HTTP/1.1\r\nHost") == ""
-    assert c.exchange("POST /echo HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\n\r\nhel") == ""
-    assert c.exchange("POST /echo HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\nExpect: 100-continue\r\n\r\n") == "HTTP/1.1 100 Continue\r\n\r\n"
+    provide { Native } {
+        let c: Ctx<Log> = demo()?
+        assert c.exchange("GET /ok HTTP/1.1\r\nHost") == ""
+        assert c.exchange("POST /echo HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\n\r\nhel") == ""
+        assert c.exchange("POST /echo HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\nExpect: 100-continue\r\n\r\n") == "HTTP/1.1 100 Continue\r\n\r\n"
+    }
 }
 
 test "pipelined requests are answered in order" {
-    let c: Ctx<Log> = demo()?
-    let reply: str = c.exchange("${get("/users/1")}${get("/users/2")}")
-    let first: u64 = reply.find("\r\n\r\n1HTTP/1.1 200")?
-    assert first > 0 && reply.ends_with("\r\n\r\n2")
+    provide { Native } {
+        let c: Ctx<Log> = demo()?
+        let reply: str = c.exchange("${get("/users/1")}${get("/users/2")}")
+        let first: u64 = reply.find("\r\n\r\n1HTTP/1.1 200")?
+        assert first > 0 && reply.ends_with("\r\n\r\n2")
+    }
 }
 
 test "requests that could be read two ways are refused and end the connection" {
-    let c: Ctx<Log> = demo()?
-    for bad in [
-        "POST /echo HTTP/1.1\r\nHost: a\r\nContent-Length: 3\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
-        "POST /echo HTTP/1.1\r\nHost: a\r\nContent-Length: 3\r\nContent-Length: 4\r\n\r\nabcd",
-        "GET /ok HTTP/1.1\r\nHost : a\r\n\r\n",
-        "GET /ok HTTP/1.1\r\n\r\n",
-        "POST /echo HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n",
-    ] {
-        let reply: str = c.exchange("$bad${get("/ok")}")
-        assert reply.starts_with("HTTP/1.1 400 ")
-        assert reply.contains("Connection: close\r\n")
-        assert !reply.contains("200 OK")
+    provide { Native } {
+        let c: Ctx<Log> = demo()?
+        for bad in [
+            "POST /echo HTTP/1.1\r\nHost: a\r\nContent-Length: 3\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+            "POST /echo HTTP/1.1\r\nHost: a\r\nContent-Length: 3\r\nContent-Length: 4\r\n\r\nabcd",
+            "GET /ok HTTP/1.1\r\nHost : a\r\n\r\n",
+            "GET /ok HTTP/1.1\r\n\r\n",
+            "POST /echo HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n",
+        ] {
+            let reply: str = c.exchange("$bad${get("/ok")}")
+            assert reply.starts_with("HTTP/1.1 400 ")
+            assert reply.contains("Connection: close\r\n")
+            assert !reply.contains("200 OK")
+        }
     }
 }
 
 test "a body over the limit is refused before it arrives" {
-    let c: Ctx<Log> = demo()?
-    assert c.exchange("POST /echo HTTP/1.1\r\nHost: a\r\nContent-Length: 1048577\r\n\r\n").starts_with("HTTP/1.1 413 ")
+    provide { Native } {
+        let c: Ctx<Log> = demo()?
+        assert c.exchange("POST /echo HTTP/1.1\r\nHost: a\r\nContent-Length: 1048577\r\n\r\n").starts_with("HTTP/1.1 413 ")
+    }
 }
 
 test "a handler cannot split the response or set its framing" {
-    let c: Ctx<Log> = demo()?
-    let reply: str = c.exchange(get("/split"))
-    assert !reply.contains("X-B")
-    assert reply.contains("Content-Length: 2\r\n") && !reply.contains("Content-Length: 9")
+    provide { Native } {
+        let c: Ctx<Log> = demo()?
+        let reply: str = c.exchange(get("/split"))
+        assert !reply.contains("X-B")
+        assert reply.contains("Content-Length: 2\r\n") && !reply.contains("Content-Length: 9")
+    }
 }
 
 test "the connection follows the request's wish" {
-    let c: Ctx<Log> = demo()?
-    assert c.exchange("GET /ok HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n").contains("Connection: close\r\n")
-    assert c.exchange("GET /ok HTTP/1.0\r\nConnection: keep-alive\r\n\r\n").contains("Connection: keep-alive\r\n")
-    assert c.exchange("GET /ok HTTP/1.0\r\n\r\n").contains("Connection: close\r\n")
+    provide { Native } {
+        let c: Ctx<Log> = demo()?
+        assert c.exchange("GET /ok HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n").contains("Connection: close\r\n")
+        assert c.exchange("GET /ok HTTP/1.0\r\nConnection: keep-alive\r\n\r\n").contains("Connection: keep-alive\r\n")
+        assert c.exchange("GET /ok HTTP/1.0\r\n\r\n").contains("Connection: close\r\n")
+    }
 }
 
 test "integers are read strictly" {
-    assert parse_i64("42") == .Some(42)
-    assert parse_i64("-7") == .Some(-7)
-    assert parse_i64("").is_none() && parse_i64("-").is_none() && parse_i64("4x").is_none()
-    assert parse_i64("1234567890123456789").is_none()
+    provide { Native } {
+        assert parse_i64("42") == .Some(42)
+        assert parse_i64("-7") == .Some(-7)
+        assert parse_i64("").is_none() && parse_i64("-").is_none() && parse_i64("4x").is_none()
+        assert parse_i64("1234567890123456789").is_none()
+    }
 }
 
 test "a JSON response of any size is whole" {
-    for n in [0u64, 1, 100, 5000] {
-        let out: std.bytes.Bytes = std.bytes.Bytes.new()
-        out.push_str("x")
-        let v: Vec<u64> = Vec.filled(n, 7)
-        push_json(mut out, v)
-        assert out.to_str()? == "x${std.json.encode(v)}"
+    provide { Native } {
+        for n in [0u64, 1, 100, 5000] {
+            let out: std.bytes.Bytes = std.bytes.Bytes.new()
+            out.push_str("x")
+            let v: Vec<u64> = Vec.filled(n, 7)
+            push_json(mut out, v)
+            assert out.to_str()? == "x${std.json.encode(v)}"
+        }
     }
+}
+
+test "a request that waits keeps its parameters, body and headers" {
+    provide { Native } {
+        let c: Ctx<Log> = demo()?
+        let one: str = "POST /later/5 HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nhi\r\n0\r\n\r\n"
+        let two: str = "POST /later/6 HTTP/1.1\r\nHost: a\r\nContent-Length: 3\r\n\r\nyou"
+        let reply: str = c.exchange("$one$two${get("/early")}")
+        assert reply.contains("X-Early: 1\r\n")
+        assert reply.contains("\r\n\r\n5 hiHTTP/1.1 200")
+        assert reply.contains("\r\n\r\n6 youHTTP/1.1 200")
+        assert reply.ends_with("\r\n\r\nok")
+        assert c.state.seen == "(L)D(L)Dh"
+    }
+}
+
+test "timers come out in order" {
+    let heap: Vec<Timer> = []
+    let x: i64 = 7
+    for i in 0u32..500 { x = (x * 7919 + 13) % 1009; timer_push(mut heap, Timer { at: x, slot: i }) }
+    let last: i64 = -1
+    for _i in 0..500 { let t: Timer = timer_pop(mut heap); assert t.at >= last; last = t.at }
+    assert heap.is_empty()
+}
+
+test "the coding follows Accept-Encoding" {
+    assert choose_coding("gzip, br") == .Brotli
+    assert choose_coding("GZIP") == .Gzip
+    assert choose_coding("br;q=0, gzip;q=0.5") == .Gzip
+    assert choose_coding("br;q=0.4,gzip;q=0.41") == .Gzip
+    assert choose_coding("br;q=0.000, identity, deflate") == .None
+    assert choose_coding("") == .None && choose_coding(",;,") == .None
+}
+
+test "a compressed response says so, and only when asked" {
+    provide { Native } {
+        let c: Ctx<Log> = demo()?
+        let br: std.bytes.Bytes = raw_exchange(mut c, "GET /long HTTP/1.1\r\nHost: a\r\nAccept-Encoding: gzip, br\r\n\r\n")
+        assert std.text.from_utf8_lossy(br).contains("Content-Encoding: br\r\n") && br.len() < 400
+        let gz: std.bytes.Bytes = raw_exchange(mut c, "GET /long HTTP/1.1\r\nHost: a\r\nAccept-Encoding: gzip\r\n\r\n")
+        assert std.text.from_utf8_lossy(gz).contains("Content-Encoding: gzip\r\n") && gz.len() < 400
+        let raw: str = c.exchange(get("/long"))
+        assert !raw.contains("Content-Encoding") && raw.contains("Vary: Accept-Encoding\r\n") && raw.len() > 1000
+        assert !c.exchange("GET /plain HTTP/1.1\r\nHost: a\r\nAccept-Encoding: br\r\n\r\n").contains("Content-Encoding")
+    }
+}
+
+priv fn raw_exchange(mut c: Ctx<Log>, wire: str) -> std.bytes.Bytes needs { Native } {
+    let _ = c.exchange(wire)
+    c.out.clone()
 }

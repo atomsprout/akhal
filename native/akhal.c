@@ -67,10 +67,12 @@ int32_t akhal_epoll_add(int32_t ep, int32_t fd, uint32_t token, bool edge) {
 void akhal_epoll_del(int32_t ep, int32_t fd) { epoll_ctl(ep, EPOLL_CTL_DEL, fd, NULL); }
 
 // Fills `out` with one word per event: the token, with the top bit set when the peer hung up.
-int32_t akhal_epoll_wait(int32_t ep, uint32_t *out, size_t cap, int32_t timeout_ms) {
+int32_t akhal_epoll_wait(int32_t ep, uint32_t *out, size_t cap, int64_t timeout_us) {
     struct epoll_event ev[512];
     int max = cap < 512 ? (int)cap : 512;
-    int n = epoll_wait(ep, ev, max, timeout_ms);
+    struct timespec ts = {.tv_sec = timeout_us / 1000000, .tv_nsec = timeout_us % 1000000 * 1000};
+    int n = epoll_pwait2(ep, ev, max, &ts, NULL);
+    if (n < 0 && (errno == ENOSYS || errno == EPERM)) n = epoll_wait(ep, ev, max, (int)((timeout_us + 999) / 1000));
     if (n < 0) return errno == EINTR ? 0 : -1;
     for (int i = 0; i < n; i++) {
         uint32_t hup = ev[i].events & (EPOLLRDHUP | EPOLLHUP | EPOLLERR) ? 0x80000000u : 0;
@@ -83,6 +85,12 @@ int64_t akhal_now_ms(void) {
     struct timespec t;
     clock_gettime(CLOCK_MONOTONIC_COARSE, &t);
     return (int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
+}
+
+int64_t akhal_now_us(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (int64_t)t.tv_sec * 1000000 + t.tv_nsec / 1000;
 }
 
 int64_t akhal_unix_seconds(void) {

@@ -2,16 +2,16 @@
 /// loop, TLS by OpenSSL.
 Package {
     name: "akhal"
-    version: "0.1.0"
+    version: "0.2.0"
     src: "src"
     caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
     deps: [Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }]
     ffi: Ffi {
         symbols: ["akhal_*"]
         linux: Link {
-            c_sources: ["native/akhal.c", "native/ring.c"]
+            c_sources: ["native/akhal.c", "native/ring.c", "native/compress.c"]
             c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2"]
-            libs: ["ssl", "crypto", "uring"]
+            libs: ["ssl", "crypto", "uring", "brotlienc", "z"]
         }
     }
 }

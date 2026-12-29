@@ -102,6 +102,11 @@ pub fn build<S>(move state: S, r: Routes<S>) -> Ctx<S> fails { http.RouteConflic
         fields: std.bytes.Bytes.new(),
         out_body: std.bytes.Bytes.new(),
         close: false,
+        squeeze: false,
+        encoded: false,
+        packed: std.bytes.Bytes.new(),
+        then: .None,
+        wait_ms: 0,
         out: std.bytes.Bytes.new(),
         date: http.date_header(std.time.Timestamp { ns: 0 }),
     }

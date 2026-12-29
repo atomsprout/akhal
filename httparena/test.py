@@ -1,0 +1,215 @@
+"""Tests the entry against the contracts in HttpArena's documentation.
+
+python3 httparena/test.py /path/to/arena     (ports 8080 and 8081 must be free)
+
+These are Akhal's own tests. They do not replace HttpArena's validation of a submitted entry.
+"""
+import gzip, http.client, json, os, random, signal, socket, ssl, subprocess, sys, tempfile, threading, time, unittest
+
+BIN = os.path.abspath(sys.argv.pop(1))
+RND = random.Random(int(os.environ.get("SEED", time.time_ns())))
+PRODUCTS = [{"id": i, "name": f"Thing {i} \"é\"", "category": RND.choice(["tools", "books"]), "price": RND.randint(1, 999),
+             "quantity": RND.randint(1, 99), "active": i % 2 == 0, "tags": ["new", "fast"][: i % 3],
+             "rating": {"score": i % 50, "count": i * 3}} for i in range(1, 51)]
+
+
+def setUpModule():
+    global proc, tmp
+    tmp = tempfile.TemporaryDirectory()
+    t = tmp.name
+    with open(t + "/d.json", "w") as f:
+        json.dump(PRODUCTS, f)
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=localhost", "-days", "2",
+                    "-out", t + "/c.pem", "-keyout", t + "/k.pem"], check=True, capture_output=True)
+    proc = subprocess.Popen([BIN], env={**os.environ, "DATASET": t + "/d.json", "TLS_CERT": t + "/c.pem", "TLS_KEY": t + "/k.pem"})
+    time.sleep(0.6)
+
+
+def tearDownModule():
+    proc.send_signal(signal.SIGTERM)
+    proc.wait(5)
+    tmp.cleanup()
+
+
+def ask(method, path, body=None, headers={}, tls=False, conn=None):
+    c = conn or (http.client.HTTPSConnection("localhost", 8081, timeout=10, context=ssl._create_unverified_context()) if tls
+                 else http.client.HTTPConnection("localhost", 8080, timeout=10))
+    if isinstance(body, str):
+        body = body.encode()
+    c.request(method, path, body, headers, encode_chunked=headers.get("Transfer-Encoding") == "chunked")
+    r = c.getresponse()
+    data = r.read()
+    if not conn:
+        c.close()
+    return r.status, r.headers, data
+
+
+def reorder(v, k):
+    if isinstance(v, dict):
+        return {key: reorder(x, k) for key, x in v.items()}
+    if isinstance(v, list):
+        v = [reorder(x, k) for x in reversed(v)]
+        r = k % len(v) if v else 0
+        return v[len(v) - r:] + v[:len(v) - r]
+    return v
+
+
+def same(a, b):
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, dict):
+        return a.keys() == b.keys() and all(same(a[k], b[k]) for k in a)
+    if isinstance(a, list):
+        return len(a) == len(b) and all(map(same, a, b))
+    return a == b
+
+
+def unique_keys(pairs):
+    assert len({k for k, _ in pairs}) == len(pairs), "a key twice"
+    return dict(pairs)
+
+
+WORDS = ["", " ", "id", "Name", "name", "é", "日本", "😀", "a\"b\\c/\t\n", "\0\x01\x7f", "\u2028", "0", "$ref", "null", "x" * 300, "\\u0041"]
+
+
+def value(depth):
+    kind = RND.randrange(9 if depth else 6)
+    if kind == 0: return RND.choice([None, True, False])
+    if kind == 1: return RND.choice([0, 1, -1, 2**31, 2**32 + 1, 2**53 - 1, 1 - 2**53, RND.randrange(10**9)])
+    if kind == 2: return RND.choice([0.1 + 0.2, 1.5e-7, -2.5e-3, RND.random() + 0.001, 1.7976931348623157e308 * 0.99])
+    if kind < 6: return RND.choice(WORDS)
+    if kind < 8: return [value(depth - 1) for _ in range(RND.randrange(9))]
+    return {RND.choice(WORDS) + str(RND.randrange(50)): value(depth - 1) for _ in range(RND.randrange(9))}
+
+
+class Entry(unittest.TestCase):
+    def test_baseline(self):
+        for _ in range(20):
+            a, b, n = (RND.randint(-999, 999) for _ in range(3))
+            path = f"/baseline11?a={a}&b={b}"
+            s, h, d = ask("GET", path)
+            self.assertEqual((s, d), (200, str(a + b).encode()))
+            self.assertTrue(h["Content-Type"].startswith("text/plain"))
+            self.assertEqual(ask("POST", path, str(n))[2], str(a + b + n).encode())
+            self.assertEqual(ask("POST", path, iter([str(n).encode()]), {"Transfer-Encoding": "chunked"})[2], str(a + b + n).encode())
+
+    def test_requests_split_at_every_byte(self):
+        wires = [b"GET /baseline11?a=13&b=42 HTTP/1.1\r\nhost: a\r\nconnection: close\r\n\r\n",
+                 b"POST /baseline11?a=13&b=42 HTTP/1.1\r\nHost: a\r\nConnection: close\r\ncontent-length: 2\r\n\r\n20",
+                 b"POST /baseline11?a=13&b=42 HTTP/1.1\r\nHost: a\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n1\r\n2\r\n1\r\n0\r\n0\r\n\r\n"]
+        open_ = []
+        for wire, want in zip(wires, (b"55", b"75", b"75")):
+            for cut in range(1, len(wire)):
+                s = socket.create_connection(("localhost", 8080), timeout=5)
+                s.sendall(wire[:cut])
+                open_.append((s, wire[cut:], want))
+        time.sleep(0.2)
+        for s, rest, _ in open_:
+            s.sendall(rest)
+        for s, _, want in open_:
+            reply = s.makefile("rb").read()
+            s.close()
+            self.assertTrue(reply.startswith(b"HTTP/1.1 200 ") and reply.endswith(b"\r\n\r\n" + want), reply)
+
+    def test_delay(self):
+        self.assertEqual(ask("GET", "/delay/0")[2], b"0")
+        self.assertEqual(ask("GET", "/delay/x")[0], 400)
+        bad = []
+        def one(ms, tls):
+            c = http.client.HTTPSConnection("localhost", 8081, context=ssl._create_unverified_context()) if tls else http.client.HTTPConnection("localhost", 8080)
+            c.connect()
+            t = time.monotonic()
+            s, h, d = ask("GET", f"/delay/{ms}", conn=c)
+            took = (time.monotonic() - t) * 1000
+            if s != 200 or d != str(ms).encode() or not ms <= took < ms + 150 or not h["Content-Type"].startswith("text/plain"):
+                bad.append((ms, s, d, took))
+            c.close()
+        ts = [threading.Thread(target=one, args=(RND.randint(1, 499), i % 4 == 0)) for i in range(64)]
+        for t in ts: t.start()
+        for t in ts: t.join()
+        self.assertEqual(bad, [])
+
+    def test_delay_pipelined_and_abandoned(self):
+        wire = lambda ms: b"GET /delay/%d HTTP/1.1\r\nHost: a\r\n\r\n" % ms
+        s = socket.create_connection(("localhost", 8080), timeout=5)
+        s.sendall(wire(80) + wire(0) + wire(30) + b"POST /echo HTTP/1.1\r\nHost: a\r\nConnection: close\r\nContent-Length: 2\r\n\r\nzz")
+        reply = s.makefile("rb").read()
+        self.assertEqual([p.split(b"HTTP")[0] for p in reply.split(b"\r\n\r\n")[1:]], [b"80", b"0", b"30", b"zz"])
+        for i in range(300):
+            s = socket.create_connection(("localhost", 8080))
+            s.sendall(wire(i % 40))
+            s.close()
+        s = socket.create_connection(("localhost", 8080), timeout=5)
+        s.sendall(wire(50))
+        s.shutdown(socket.SHUT_WR)
+        self.assertTrue(s.makefile("rb").read().endswith(b"\r\n\r\n50"))
+
+    def test_products(self):
+        for tls in (False, True):
+            for coding in (None, "gzip, br", "gzip"):
+                n, m = RND.randint(5, 50), RND.randint(1, 97)
+                s, h, d = ask("GET", f"/json/{n}?m={m}", headers={"Accept-Encoding": coding or "identity"}, tls=tls)
+                self.assertEqual(h["Content-Type"], "application/json")
+                if coding is None:
+                    self.assertIsNone(h["Content-Encoding"])
+                elif "br" in coding:
+                    self.assertEqual(h["Content-Encoding"], "br")
+                    d = subprocess.run(["curl", "-sk", "--compressed", "-H", "Accept-Encoding: br", f"http{'s' if tls else ''}://localhost:808{int(tls)}/json/{n}?m={m}"], capture_output=True).stdout
+                else:
+                    self.assertEqual(h["Content-Encoding"], "gzip")
+                    d = gzip.decompress(d)
+                want = [{**p, "total": p["price"] * p["quantity"] * m} for p in PRODUCTS[:n]]
+                self.assertEqual(json.loads(d), {"items": want, "count": n})
+
+    def test_documents(self):
+        c = http.client.HTTPConnection("localhost", 8080, timeout=10)
+        for i in range(400):
+            doc, k = {"r": value(6)} if i % 2 else [value(5) for _ in range(i % 12)], RND.choice([0, 1, 2, 7, 999_999_999, RND.randrange(10**9)])
+            s, h, d = ask("POST", f"/json?k={k}", json.dumps(doc, ensure_ascii=i % 3 == 0, indent=i % 4 or None).encode(), conn=c)
+            self.assertEqual((s, h["Content-Type"]), (200, "application/json"))
+            self.assertTrue(same(json.loads(d, object_pairs_hook=unique_keys), reorder(doc, k)))
+            self.assertNotIn(b"NaN", d)
+
+    def test_large_and_deep_documents(self):
+        deep = 1
+        for i in range(32): deep = [deep, i] if i % 2 else {"d": deep}
+        full = {"pad": "", "n": list(range(20_000)), "o": {str(i): i for i in range(2000)}}
+        full["pad"] = "x" * (1_048_576 - len(json.dumps(full)))
+        for doc in (deep, full, {}, []):
+            body = json.dumps(doc)
+            s, _, d = ask("POST", "/json?k=3", body)
+            self.assertEqual(s, 200)
+            self.assertTrue(same(json.loads(d), reorder(doc, 3)))
+        self.assertIn(b"Arena", ask("POST", "/json?k=0", b'["\\u0041rena"]')[2])
+
+    def test_malformed_documents(self):
+        for bad in [b"", b"{", b"[1,]", b"{\"a\":1,}", b"[1", b"{\"a\":[1}", b"[01]", b"[NaN]", b"[Infinity]", b"['a']", b"[1]x", b"[\"\n\"]", b"[+1]", b"[1.]",
+                    b"[.5]", b"[\"\\x\"]", b"[\"\\u12\"]", b"[tru]", b"// c\n[]", b"[" * 100_000, b"[1 2]", b"{1:2}", b"{\"a\" 1}", b"[-]", b"[1e]"]:
+            self.assertEqual(ask("POST", "/json?k=1", bad)[0], 400, bad[:20])
+        for odd in [b"[\"\\ud800\"]", b"[\"\xff\"]", b"[1e999]", b"[1e-999]", b"\xef\xbb\xbf[]", b"1", b"\"a\"", b"{\"a\":1,\"a\":2}"]:
+            self.assertIn(ask("POST", "/json?k=1", odd)[0], (200, 400))
+        self.assertEqual(ask("POST", "/json?k=1", b"[1,2]")[2], b"[1,2]")
+
+    def test_echo_over_tls(self):
+        for n in (0, 1, 1024, 10_240, 102_400):
+            body = os.urandom(n)
+            s, _, d = ask("POST", "/echo", body, tls=True)
+            self.assertTrue(s == 200 and d == body)
+            s, _, d = ask("POST", "/echo", iter([body[i:i + 7000] for i in range(0, n, 7000)]), {"Transfer-Encoding": "chunked"}, tls=True)
+            self.assertTrue(s == 200 and d == body)
+
+    def test_tls_offers_http11(self):
+        ctx = ssl._create_unverified_context()
+        ctx.set_alpn_protocols(["h2", "http/1.1"])
+        with ctx.wrap_socket(socket.create_connection(("localhost", 8081))) as s:
+            self.assertEqual((s.selected_alpn_protocol(), s.version()), ("http/1.1", "TLSv1.3"))
+
+    def test_other_loopback_addresses_and_idle_time(self):
+        s = socket.create_connection(("127.0.0.32", 8080), timeout=10)
+        time.sleep(6)
+        s.sendall(b"GET /baseline11?a=1&b=2 HTTP/1.1\r\nHost: a\r\n\r\n")
+        self.assertTrue(s.recv(4096).endswith(b"3"))
+
+
+if __name__ == "__main__":
+    unittest.main()

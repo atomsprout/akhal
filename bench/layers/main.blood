@@ -10,7 +10,7 @@ fn sum(mut c: akhal.Ctx<Nothing>) {
 
 fn pass(mut c: akhal.Ctx<Nothing>) { c.next() }
 
-fn measure(routes: u64, layers: u64) needs { std.sys.Clock, std.sys.Stdio } {
+fn measure(routes: u64, layers: u64) needs { std.sys.Clock, std.sys.Stdio, akhal.Native } {
     let r: akhal.Routes<Nothing> = akhal.routes()
     for _i in 0..layers { r.wrap(pass) }
     r.get("/baseline11", sum)
@@ -29,7 +29,7 @@ fn measure(routes: u64, layers: u64) needs { std.sys.Clock, std.sys.Stdio } {
 }
 
 pub fn main() {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, akhal.Native } {
         measure(1, 0)
         measure(1, 1)
         measure(1, 10)

@@ -37,6 +37,14 @@ pub struct Ctx<S> {
     priv fields: std.bytes.Bytes,
     priv out_body: std.bytes.Bytes,
     priv close: bool,
+    /// Compress the body if the client takes it.
+    priv squeeze: bool,
+    /// The handler set `Content-Encoding` itself.
+    priv encoded: bool,
+    priv packed: std.bytes.Bytes,
+    /// What `after` asked for.
+    priv then: Option<fn(mut Ctx<S>)>,
+    priv wait_ms: u64,
     /// Responses not sent yet.
     priv out: std.bytes.Bytes,
     priv date: [u8; 37],
@@ -180,6 +188,7 @@ pub fn Ctx.set<S>(mut c: Ctx<S>, name: str, value: str) {
     for own in ["date", "content-length", "content-type", "connection", "transfer-encoding"] {
         if std.bytes.eq_ignore_ascii_case(n, 0, n.len, own) { return }
     }
+    if std.bytes.eq_ignore_ascii_case(n, 0, n.len, "content-encoding") { c.encoded = true }
     c.fields.push_bytes(n)
     c.fields.push_str(": ")
     c.fields.push_bytes(v)

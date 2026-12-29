@@ -27,6 +27,7 @@ priv fn settle<S>(mut w: Worker<S>, id: u64) {
 }
 
 priv fn ring_drop<S>(mut w: Worker<S>, id: u64) needs { Native } {
+    unpark(mut w, id)
     Native.ring_close(w.ring, w.conns[id].fd, id.to_u32(), w.conns[id].receiving, w.conns[id].sending)
     w.conns[id].fd = -1
     settle(mut w, id)
@@ -47,6 +48,7 @@ priv fn ring_accepted<S>(mut w: Worker<S>, fd: i32) needs { Native } {
 /// Sends the responses in `c.out`, or ends the connection when it has nothing left to do.
 priv fn ring_flush<S>(mut w: Worker<S>, id: u64) needs { Native } {
     if w.c.out.is_empty() {
+        if w.conns[id].parked != 0 { return }
         if w.conns[id].closing || w.conns[id].hup { ring_drop(mut w, id) }
         else if !w.conns[id].receiving { ring_receive(mut w, id) }
         return
@@ -66,7 +68,8 @@ priv fn ring_data<S>(mut w: Worker<S>, id: u64, slot: u32, n: u64) needs { Nativ
         Native.ring_take(w.ring, slot, mut w.c.rx.slice_mut(0, 0))
         return
     }
-    if have == 0 && !w.conns[id].sending {
+    let busy: bool = w.conns[id].sending || w.conns[id].parked != 0
+    if have == 0 && !busy {
         Native.ring_take(w.ring, slot, mut w.c.rx.slice_mut(0, n))
         digest(mut w, id, n, false)
         ring_flush(mut w, id)
@@ -76,7 +79,7 @@ priv fn ring_data<S>(mut w: Worker<S>, id: u64, slot: u32, n: u64) needs { Nativ
     if size < have + n { w.conns[id].held.resize(std.num.max(have + n, size * 2), 0) }
     Native.ring_take(w.ring, slot, mut w.conns[id].held.slice_mut(have, have + n))
     w.conns[id].have = have + n
-    if w.conns[id].sending {
+    if busy {
         w.conns[id].fresh = true
         // The peer sends faster than it reads: let TCP hold it back.
         if have <= MAX_WAITING && have + n > MAX_WAITING && w.conns[id].receiving {
@@ -107,11 +110,12 @@ priv fn ring_received<S>(mut w: Worker<S>, id: u64, res: i64, flags: u64) needs 
         // The kernel ended the request early; `ring_flush` or the end of the send starts another.
         return
     }
+    let busy: bool = w.conns[id].sending || w.conns[id].parked != 0
     if res == 0 {
         w.conns[id].hup = true
-        if !w.conns[id].sending { ring_drop(mut w, id) }
+        if !busy { ring_drop(mut w, id) }
     } else if res == ENOBUFS || res == ECANCELED {
-        if !w.conns[id].sending { ring_receive(mut w, id) }
+        if !busy { ring_receive(mut w, id) }
     } else {
         ring_drop(mut w, id)
     }
@@ -135,6 +139,7 @@ priv fn ring_sent<S>(mut w: Worker<S>, id: u64, res: i64) needs { Native } {
         w.spare.push(move done)
     }
     if w.conns[id].closing { ring_drop(mut w, id) }
+    else if w.conns[id].parked != 0 { if w.conns[id].due { wake(mut w, id) } }
     else if w.conns[id].paused || w.conns[id].fresh { ring_held(mut w, id) }
     else { ring_flush(mut w, id) }
 }
@@ -145,10 +150,11 @@ priv fn ring_loop<S>(mut w: Worker<S>, o: Options, mut polled: Vec<u32>) needs {
     let clear_paused: bool = false
     let events: Vec<u64> = Vec.filled(1024, 0)
     while !Native.stopping() {
-        let n: i32 = Native.ring_wait(w.ring, mut events, if w.again.is_empty() { 1000 } else { 0 })
+        let n: i32 = Native.ring_wait(w.ring, mut events, nap(w))
         if n < 0 { return }
         let before: i64 = w.second
         tick(mut w, o)
+        run_timers(mut w)
         if clear_paused && w.second != before { clear_paused = false; Native.ring_accept(w.ring, w.on.clear) }
         let sealed: bool = !w.again.is_empty()
         for i in 0..n.to_u64() {

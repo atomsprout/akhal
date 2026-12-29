@@ -147,6 +147,29 @@ class Plain(unittest.TestCase):
         self.assertLess(len(links()), 40)
         self.assertEqual(worker(), before, "the worker died")
 
+    def test_waiting_requests(self):
+        def ask(ms, body):
+            return b"POST /wait/%d HTTP/1.1\r\nHost: a\r\nContent-Length: %d\r\n\r\n" % (ms, len(body)) + body
+        before, start = worker(), time.monotonic()
+        crowd = [(self.connect(), 20 + i * 7 % 300) for i in range(100)]
+        for s, ms in crowd:
+            s.sendall(ask(ms, b"%d" % ms) + post(b"next") + ask(1, b""))
+        for s, ms in crowd:
+            self.assertEqual(talk(s, b"", 3), [(200, b"%d:%d" % (ms, ms)), (200, b"next"), (200, b"1:")])
+        self.assertLess(time.monotonic() - start, 5)
+        # A wait after a large response, more input during a wait, and clients that do not stay.
+        s = self.connect()
+        s.sendall(b"GET /big HTTP/1.1\r\nHost: a\r\n\r\n" * 30 + ask(5, b"x"))
+        time.sleep(0.2)
+        self.assertEqual(talk(s, post(b"z" * 900_000), 32)[30:], [(200, b"5:x"), (200, b"z" * 900_000)])
+        for i in range(100):
+            s = self.connect()
+            s.sendall(ask(i, b"gone"))
+            s.close()
+        time.sleep(0.3)
+        self.assertEqual(talk(self.connect(), ask(3, b"y"), 1), [(200, b"3:y")])
+        self.assertEqual(worker(), before, "the worker died")
+
     def test_reply_after_the_client_stops_sending(self):
         s = self.connect()
         s.sendall(post(b"bye"))

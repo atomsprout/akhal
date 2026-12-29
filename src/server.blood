@@ -71,6 +71,10 @@ priv struct Conn {
     /// Response bytes the socket did not take, from `sent` on.
     tx: std.bytes.Bytes,
     sent: u64 = 0,
+    /// Its place in `Worker.parked` plus one while a request waits, and whether the wait is over but
+    /// earlier responses are not sent yet.
+    parked: u32 = 0,
+    due: bool = false,
     // The rest is for connections on io_uring.
     on_ring: bool = false,
     receiving: bool = false,
@@ -94,6 +98,12 @@ priv struct Worker<S> {
     free: Vec<u32>,
     /// Connections that used up their turns with input left.
     again: Vec<u32>,
+    /// Requests waiting for a timer.
+    parked: Vec<Parked<S>>,
+    parked_free: Vec<u32>,
+    timers: Vec<Timer>,
+    /// Milliseconds for timeouts and microseconds for timers, both read after each wait.
+    us: i64,
     now: i64,
     /// False while the process is out of descriptors.
     accepting: bool,
@@ -110,6 +120,7 @@ priv fn Worker.drop_conn<S>(mut w: Worker<S>, id: u64, clean: bool) needs { Nati
     let fd: i32 = w.conns[id].fd
     if fd < 0 { return }
     if w.conns[id].on_ring { ring_drop(mut w, id); return }
+    unpark(mut w, id)
     if w.conns[id].ssl != 0 { Native.tls_close(w.conns[id].ssl, clean) }
     let queued: bool = w.conns[id].queued
     w.conns[id] = new_conn(-1, 0, 0)
@@ -182,7 +193,7 @@ priv fn Worker.flush<S>(mut w: Worker<S>, id: u64) -> bool needs { Native } {
 
 /// Answers the requests in `c.rx[0..have]` and keeps what is left of them. `own` says that `c.rx`
 /// is the connection's buffer, swapped in; it is swapped back here.
-priv fn digest<S>(mut w: Worker<S>, id: u64, have: u64, own: bool) {
+priv fn digest<S>(mut w: Worker<S>, id: u64, have: u64, own: bool) needs { Native } {
     let fed: Fed = feed(mut w.c, have, w.max_body)
     w.conns[id].paused = fed.after is .Paused
     if fed.after is .Close { w.conns[id].closing = true }
@@ -200,12 +211,18 @@ priv fn digest<S>(mut w: Worker<S>, id: u64, have: u64, own: bool) {
         w.conns[id].since = w.now
     }
     w.conns[id].have = left
+    if fed.after is .Parked { park(mut w, id) }
 }
 
 /// Reads, answers and sends until the socket has nothing more or takes nothing more. Events are
 /// edge-triggered, so stopping any earlier means asking for another turn in `again`.
 priv fn Worker.ready<S>(mut w: Worker<S>, id: u64) needs { Native } {
     if !w.drain(id) { return }
+    if w.conns[id].parked != 0 {
+        // Input waits in the socket until the request is answered.
+        if w.conns[id].due { wake(mut w, id) }
+        return
+    }
     for _turn in 0..TURNS {
         // An idle connection owns no buffer: it reads into the worker's.
         let own: bool = w.conns[id].have > 0
@@ -229,17 +246,23 @@ priv fn Worker.ready<S>(mut w: Worker<S>, id: u64) needs { Native } {
             drained = ssl == 0 && have < room && !w.conns[id].hup
         }
         digest(mut w, id, have, own)
-        if !w.flush(id) { return }
+        if !w.flush(id) || w.conns[id].parked != 0 { return }
         if drained && !w.conns[id].paused { return }
     }
     if !w.conns[id].queued { w.conns[id].queued = true; w.again.push(id.to_u32()) }
+}
+
+/// Answers a request whose wait is over, then goes on with the connection.
+priv fn wake<S>(mut w: Worker<S>, id: u64) needs { Native } {
+    if !resume(mut w, id) { return }
+    if w.conns[id].on_ring { ring_flush(mut w, id) } else if w.flush(id) { w.ready(id) }
 }
 
 /// Closes connections that have waited too long, for a request, for the rest of one, or for the
 /// peer to read.
 priv fn Worker.sweep<S>(mut w: Worker<S>, idle_ms: i64, request_ms: i64) needs { Native } {
     for id in 0..w.conns.len() {
-        if w.conns[id].fd < 0 { continue }
+        if w.conns[id].fd < 0 || w.conns[id].parked != 0 { continue }
         let limit: i64 = if w.conns[id].have > 0 || !w.conns[id].tx.is_empty() { request_ms } else { idle_ms }
         if w.now - w.conns[id].since > limit { w.drop_conn(id, false) }
     }
@@ -248,6 +271,7 @@ priv fn Worker.sweep<S>(mut w: Worker<S>, idle_ms: i64, request_ms: i64) needs {
 /// Keeps the clock, and once a second the `Date` line and the timeouts.
 priv fn tick<S>(mut w: Worker<S>, o: Options) needs { Native } {
     w.now = Native.now_ms()
+    w.us = Native.now_us()
     let wall: i64 = Native.unix_seconds()
     if wall == w.second { return }
     w.second = wall
@@ -266,9 +290,9 @@ priv fn Worker.epoll_listen<S>(mut w: Worker<S>) needs { Native } {
 }
 
 /// Waits for epoll and handles what it reports. The number of events, negative when epoll fails.
-priv fn poll_epoll<S>(mut w: Worker<S>, timeout_ms: i32, o: Options, mut events: Vec<u32>) -> i32 needs { Native } {
-    let n: i32 = Native.epoll_wait(w.ep, mut events, timeout_ms)
-    if w.ring == 0 { tick(mut w, o) }
+priv fn poll_epoll<S>(mut w: Worker<S>, timeout_us: i64, o: Options, mut events: Vec<u32>) -> i32 needs { Native } {
+    let n: i32 = Native.epoll_wait(w.ep, mut events, timeout_us)
+    if w.ring == 0 { tick(mut w, o); run_timers(mut w) }
     for i in 0..std.num.max(n, 0).to_u64() {
         let token: u32 = events[i] & 0x7fff_ffff
         if token >= FIRST_CONN {
@@ -304,7 +328,8 @@ priv fn work<S>(move c: Ctx<S>, on: Listeners, o: Options) needs { Native } {
     if ep < 0 { return }
     let ring: u64 = if o.engine == .Auto { Native.ring_new() } else { 0 }
     let w: Worker<S> = Worker {
-        c, ep, on, conns: [], free: [], again: [], now: Native.now_ms(), second: 0, max_body: o.max_body,
+        c, ep, on, conns: [], free: [], again: [],
+        parked: [], parked_free: [], timers: [], us: Native.now_us(), now: Native.now_ms(), second: 0, max_body: o.max_body,
         accepting: true, ring, spare: [],
     }
     w.c.rx = std.bytes.Bytes.zeroed(RECV_BYTES)
@@ -318,7 +343,7 @@ priv fn work<S>(move c: Ctx<S>, on: Listeners, o: Options) needs { Native } {
         return
     }
     while !Native.stopping() {
-        if poll_epoll(mut w, if w.again.is_empty() { 1000 } else { 0 }, o, mut events) < 0 { return }
+        if poll_epoll(mut w, nap(w), o, mut events) < 0 { return }
     }
 }
 

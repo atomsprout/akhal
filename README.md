@@ -1,14 +1,22 @@
 # Akhal
 
-An Express-style HTTP framework for [Blood](https://github.com/anomalyco/blood), built for speed.
+An Express-style HTTP/1.1 framework for [Blood](https://github.com/anomalyco/blood), built for speed.
+
+> **Prototype.** Blood is pre-alpha and Akhal is young: APIs will change, and neither belongs in
+> production yet. Linux only.
 
 ```blood
+namespace hello
+
+struct State { visits: u64 }
+
 fn server_name(mut c: akhal.Ctx<State>) {
-    c.next()
     c.set("Server", "akhal")
+    c.next()
 }
 
 fn hello(mut c: akhal.Ctx<State>) {
+    c.state.visits += 1
     let name: str = c.param("name") ?? "you"
     c.text(200, "hello $name\n")
 }
@@ -18,38 +26,124 @@ pub fn main() -> u8 {
     app.wrap(server_name)
     app.get("/hello/{name}", hello)
     provide { std.sys.Host, akhal.Native } {
-        try { akhal.serve(State {}, app)?; 0 } catch { e => { std.sys.Stdio.eprintln("$e"); 1 } }
+        try { akhal.serve(State { visits: 0 }, app)?; 0 } catch {
+            e => { std.sys.Stdio.eprintln("$e"); 1 },
+        }
     }
 }
 ```
 
-This is a prototype. Blood itself is pre-alpha, so do not put it in production.
+The name is from the Akhal-Teke, a horse breed known for speed and endurance.
 
-## What it does
+## Install
 
-- Routes with `{name}` parameters and a last `*rest`, groups with `mount`, 404 and 405 with `Allow`.
-- Middleware is a handler that calls `c.next()`. It covers the routes registered after it.
-- Query, headers, JSON in and out, bodies with a length or in chunks, pipelining, `Expect`.
-- HTTPS through OpenSSL.
-- io_uring on Linux 6.1 or newer, and epoll where the kernel lacks it or forbids it. HTTPS
-  connections are always on epoll. `Options.engine` can ask for epoll.
-- One process per CPU. A handler that traps ends its own worker, which drops that worker's
-  connections, and the supervisor starts a new one. Workers do not share `state`.
+You need Linux, [Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26), clang, and
+some headers:
 
-Not there yet: HTTP/2, WebSocket, compression, streaming, static files, handlers that wait
-without blocking their worker, anything but Linux.
+```sh
+apt install libssl-dev liburing-dev libbrotli-dev zlib1g-dev
+```
 
-## Build and test
+Add Akhal to your `package.blood`, with the full hash of a commit as `rev`, and run
+`blood pkg lock`. The grants are for the packages Akhal itself uses.
 
-Needs Blood 0.0.26, clang, and the headers of OpenSSL and liburing
-(`apt install libssl-dev liburing-dev`).
+```blood
+Package {
+    name: "hello"
+    toolchain: "0.0.26"
+    deps: [Dep {
+        name: "akhal"
+        source: .Git { url: "https://github.com/atomsprout/vein.git", rev: "FULL_COMMIT_HASH" }
+        allow_ffi: true
+        caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    }]
+    grants: [
+        Grant { via: ["akhal", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Grant { via: ["akhal", "http", "schedule"], caps: [.Clock] }
+        Grant { via: ["akhal", "http", "tls"], caps: [.Fs] }
+        Grant { via: ["akhal", "http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+}
+```
+
+Build for speed with `blood build hello.main -o hello --opt 3 --lto full`.
+
+## Guide
+
+**Routes.** `app.get`, `post`, `put`, `patch`, `delete`, or `app.on(method, path, handler)`.
+`{name}` is a parameter and a last `*rest` takes the rest of the path. A `GET` route also answers
+`HEAD`. `app.mount("/api", other)` adds another `Routes` under a prefix. Unknown paths get 404 and
+wrong methods 405 with `Allow`.
+
+**Middleware** is a handler that calls `c.next()`. `app.wrap(f)` puts it around the routes
+registered after it. Not calling `next` answers the request on the spot.
+
+**The request**
+
+| | |
+|---|---|
+| `c.method()`, `c.path()`, `c.raw_query()` | as sent |
+| `c.param("id")`, `c.query("q")` | decoded, `Option<str>` |
+| `c.param_i64("id")`, `c.query_i64("n")` | `Option<i64>` |
+| `c.header("accept")` | in any letter case |
+| `c.body()` | bytes, with chunked coding removed |
+| `c.json<State, T>()` | the body as `T`, or as a `std.json.Value` |
+
+**The response**
+
+| | |
+|---|---|
+| `c.text(200, s)`, `c.number(200, n)` | plain text |
+| `c.send(200, value)` | JSON |
+| `c.bytes(200, "image/png", b)` | anything else |
+| `c.set("Name", "value")`, `c.set_status(201)` | headers and status |
+| `c.close_after()` | close the connection afterwards |
+
+Akhal writes `Date`, `Content-Length`, `Content-Type` and `Connection` itself.
+
+**Waiting.** `c.after(250, then)` runs the handler `then` on the same request 250 ms later, and the
+worker serves others meanwhile. Code after `c.next()` in middleware runs before the wait. Timers
+are the only thing to wait for so far: a call that blocks, blocks its whole worker.
+
+**Compression.** `app.wrap(akhal.compress)` sends text and JSON as brotli or gzip to clients that
+accept them.
+
+**HTTPS.** Set `tls_port`, `cert` and `key` in `akhal.Options`. OpenSSL does the TLS.
+
+**Tests** need no socket. `akhal.build(state, routes)?` gives a `Ctx`, and
+`c.exchange("GET / HTTP/1.1\r\nHost: a\r\n\r\n")` returns the raw response.
+
+**State.** There is one worker process per CPU, and each has its own copy of the state. Data that
+requests share belongs in a database.
+
+**Options** and their defaults: `host` 0.0.0.0, `port` 8080, `workers` one per CPU, `max_body`
+1 MiB, `idle_ms` 75,000, `request_ms` 30,000, `backlog` 4096, `engine` `.Auto`.
+
+## How it works
+
+- Every worker has its own listener (`SO_REUSEPORT`) and event loop, and is pinned to its CPU when
+  there is one worker for each.
+- Plain connections run on io_uring on Linux 6.1 or newer, and on epoll where the kernel lacks it
+  or forbids it, as Docker does by default. HTTPS connections are always on epoll.
+- A handler that traps ends its worker and drops that worker's connections. The supervisor starts
+  another.
+
+Missing: HTTP/2 and HTTP/3, WebSocket, streaming, static files, database drivers that do not
+block, and platforms other than Linux.
+
+## Develop
 
 ```sh
 blood test
 blood run hello.main
 blood build live.main -o live && python3 tests/server_test.py ./live
 ENGINE=epoll python3 tests/server_test.py ./live
+blood build arena.main -o arena && python3 httparena/test.py ./arena
 ```
+
+`src/` is the framework, `native/` the C it calls, `examples/hello` a small application, `bench/`
+the comparison below, and `httparena/` an entry for [HttpArena](https://www.http-arena.com) that
+has not been submitted.
 
 ## Speed
 
@@ -66,9 +160,16 @@ Rounds differ by 10% and sometimes 30% on this machine, so small differences mea
 the second row a tie. With a new connection for every request io_uring is no faster than epoll.
 The numbers do not compare with those of HttpArena, which uses 64 cores.
 
+Other work on one CPU, one run each: 21,651 compressed 40-item JSON responses per second, 60,558
+of them over TLS without compression, and 55,657 echoes of 10 KB over TLS.
+
 Everything Akhal does in user space for a small `GET` takes about 105 ns, with 1 route or 500 and
 with 0 middleware or 10 (`bench/layers`). A request over a socket takes about 6,000 ns, nearly
 all of it in the kernel.
 
 To repeat it, build `bench.main` with `--opt 3 --lto full`, build `bench/ntex` and `bench/gin`,
 and pass the binaries to `bench/run.sh ROUNDS SECONDS name=path ...`.
+
+## License
+
+[MIT](LICENSE)

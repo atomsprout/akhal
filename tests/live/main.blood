@@ -9,6 +9,13 @@ fn echo(mut c: akhal.Ctx<State>) {
 
 fn big(mut c: akhal.Ctx<State>) { c.text(200, "x".repeat(100_000)) }
 
+fn wait(mut c: akhal.Ctx<State>) { c.after((c.param_i64("ms") ?? 0).to_u64(), waited) }
+
+fn waited(mut c: akhal.Ctx<State>) {
+    let text: str = "${c.param("ms") ?? "?"}:${std.text.from_utf8_lossy(c.body())}"
+    c.text(200, text)
+}
+
 /// Traps, as an out-of-range index in a handler would.
 fn trap(mut c: akhal.Ctx<State>) {
     let none: Vec<u16> = []
@@ -22,6 +29,7 @@ pub fn main() -> u8 {
     let r: akhal.Routes<State> = akhal.routes()
     r.post("/echo", echo)
     r.get("/big", big)
+    r.post("/wait/{ms}", wait)
     r.get("/trap", trap)
     provide { std.sys.Host, akhal.Native } {
         let o: akhal.Options = akhal.Options {
