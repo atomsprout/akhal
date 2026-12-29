@@ -1,0 +1,27 @@
+# akhal
+
+[Akhal](https://github.com/atomsprout/vein) is an Express-style framework for Blood. This entry has
+**not been submitted** to HttpArena, and its validation has not been run on it.
+
+| Profile | Route | What answers |
+|---|---|---|
+| baseline, limited-conn, connections-1m, latency-1m, latency-10k | `/baseline11` | `c.query_i64`, `c.body`, `c.number` |
+| async | `/delay/{ms}` | `c.after` |
+| json | `POST /json?k=` | `std.json.Value`, reordered in place |
+| json-comp, json-tls | `/json/{count}?m=` | typed values through `c.send`, with the `akhal.compress` middleware |
+| 8gbit | `POST /echo` | `c.body`, `c.bytes` |
+
+## Declarations
+
+- **Type `experimental`**: Akhal has no production use to point to.
+- **Mode `tuned`**: Blood 0.0.26 is pre-alpha, and Akhal is pinned to a commit because it has no
+  stable release. The settings are Akhal's defaults.
+- **CPU affinity**: Akhal starts one worker per CPU it may use and pins each to its own.
+- **TLS** is OpenSSL. **JSON** is `std.json`, from Blood's standard library.
+- **Compression** is Google's brotli at quality 3 and zlib at level 5, Akhal's defaults.
+
+## Files
+
+`Dockerfile` builds the image from this directory with `image/package.blood`, which takes Akhal from
+its repository like any application would. The `package.blood` beside this file builds the same
+source against the working tree. `test.py` holds our own tests of the endpoints.
