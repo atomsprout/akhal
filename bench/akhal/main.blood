@@ -47,6 +47,7 @@ pub fn main() -> u8 {
             port: env("PORT").to_u16(),
             workers: env("WORKERS"),
             tls_port: env("TLS_PORT").to_u16(),
+            engine: if std.sys.Env.var("ENGINE") == .Some("epoll") { .Epoll } else { .Auto },
             cert: std.sys.Env.var("CERT") ?? "",
             key: std.sys.Env.var("KEY") ?? "",
         }

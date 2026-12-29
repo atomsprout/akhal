@@ -1,0 +1,174 @@
+/// The io_uring event loop. It serves plain connections itself; HTTPS stays on epoll, whose own
+/// descriptor the ring watches, because OpenSSL reads and writes the socket.
+///
+/// A connection has at most one receive and one send with the kernel. Its slot is reused only
+/// once both have had their last event, and the bytes of a send stay in `Conn.tx` until then.
+namespace akhal
+
+priv const RING_ACCEPT: u64 = 1
+priv const RING_POLL: u64 = 2
+priv const RING_RECV: u64 = 3
+priv const RING_SEND: u64 = 4
+/// Completion flag: the multishot request goes on.
+priv const RING_MORE: u64 = 2
+priv const ENOBUFS: i64 = -105
+priv const ECANCELED: i64 = -125
+/// Input one connection may have waiting while its responses are being sent.
+priv const MAX_WAITING: u64 = 256 * 1024
+/// Send buffers kept for reuse, and the largest worth keeping.
+priv const SPARE_COUNT: u64 = 1024
+priv const SPARE_BYTES: u64 = 64 * 1024
+
+/// Frees the slot of a closed connection once the kernel is done with it.
+priv fn settle<S>(mut w: Worker<S>, id: u64) {
+    if w.conns[id].receiving || w.conns[id].sending { return }
+    w.conns[id] = new_conn(-1, 0, 0)
+    w.free.push(id.to_u32())
+}
+
+priv fn ring_drop<S>(mut w: Worker<S>, id: u64) needs { Native } {
+    Native.ring_close(w.ring, w.conns[id].fd, id.to_u32(), w.conns[id].receiving, w.conns[id].sending)
+    w.conns[id].fd = -1
+    settle(mut w, id)
+}
+
+priv fn ring_receive<S>(mut w: Worker<S>, id: u64) needs { Native } {
+    w.conns[id].receiving = true
+    Native.ring_recv(w.ring, w.conns[id].fd, id.to_u32())
+}
+
+priv fn ring_accepted<S>(mut w: Worker<S>, fd: i32) needs { Native } {
+    let conn: Conn = new_conn(fd, 0, w.now)
+    conn.on_ring = true
+    let id: u64 = place(mut w, move conn)
+    ring_receive(mut w, id)
+}
+
+/// Sends the responses in `c.out`, or ends the connection when it has nothing left to do.
+priv fn ring_flush<S>(mut w: Worker<S>, id: u64) needs { Native } {
+    if w.c.out.is_empty() {
+        if w.conns[id].closing || w.conns[id].hup { ring_drop(mut w, id) }
+        else if !w.conns[id].receiving { ring_receive(mut w, id) }
+        return
+    }
+    let next: std.bytes.Bytes = (try w.spare.pop()).ok() ?? std.bytes.Bytes.new()
+    w.conns[id].tx = std.mem.replace(mut w.c.out, move next)
+    w.conns[id].sent = 0
+    w.conns[id].sending = true
+    w.conns[id].since = w.now
+    Native.ring_send(w.ring, w.conns[id].fd, id.to_u32(), w.conns[id].tx)
+}
+
+/// `n` bytes arrived in the kernel's buffer `slot`.
+priv fn ring_data<S>(mut w: Worker<S>, id: u64, slot: u32, n: u64) needs { Native } {
+    let have: u64 = w.conns[id].have
+    if w.conns[id].fd < 0 || w.conns[id].closing {
+        Native.ring_take(w.ring, slot, mut w.c.rx.slice_mut(0, 0))
+        return
+    }
+    if have == 0 && !w.conns[id].sending {
+        Native.ring_take(w.ring, slot, mut w.c.rx.slice_mut(0, n))
+        digest(mut w, id, n, false)
+        ring_flush(mut w, id)
+        return
+    }
+    let size: u64 = w.conns[id].held.len()
+    if size < have + n { w.conns[id].held.resize(std.num.max(have + n, size * 2), 0) }
+    Native.ring_take(w.ring, slot, mut w.conns[id].held.slice_mut(have, have + n))
+    w.conns[id].have = have + n
+    if w.conns[id].sending {
+        w.conns[id].fresh = true
+        // The peer sends faster than it reads: let TCP hold it back.
+        if have <= MAX_WAITING && have + n > MAX_WAITING && w.conns[id].receiving {
+            Native.ring_cancel_recv(w.ring, id.to_u32())
+        }
+    } else {
+        ring_held(mut w, id)
+    }
+}
+
+/// Answers the requests in `held`.
+priv fn ring_held<S>(mut w: Worker<S>, id: u64) needs { Native } {
+    std.mem.swap(mut w.c.rx, mut w.conns[id].held)
+    w.conns[id].fresh = false
+    let have: u64 = w.conns[id].have
+    digest(mut w, id, have, true)
+    ring_flush(mut w, id)
+}
+
+priv fn ring_received<S>(mut w: Worker<S>, id: u64, res: i64, flags: u64) needs { Native } {
+    if flags & RING_MORE == 0 { w.conns[id].receiving = false }
+    if res > 0 { ring_data(mut w, id, (flags >> 16).to_u32(), res.to_u64()) }
+    if w.conns[id].fd < 0 {
+        if w.conns[id].on_ring { settle(mut w, id) }
+        return
+    }
+    if res > 0 {
+        // The kernel ended the request early; `ring_flush` or the end of the send starts another.
+        return
+    }
+    if res == 0 {
+        w.conns[id].hup = true
+        if !w.conns[id].sending { ring_drop(mut w, id) }
+    } else if res == ENOBUFS || res == ECANCELED {
+        if !w.conns[id].sending { ring_receive(mut w, id) }
+    } else {
+        ring_drop(mut w, id)
+    }
+}
+
+priv fn ring_sent<S>(mut w: Worker<S>, id: u64, res: i64) needs { Native } {
+    w.conns[id].sending = false
+    if w.conns[id].fd < 0 { settle(mut w, id); return }
+    if res < 0 { ring_drop(mut w, id); return }
+    w.conns[id].since = w.now
+    w.conns[id].sent += res.to_u64()
+    if w.conns[id].sent < w.conns[id].tx.len() {
+        w.conns[id].sending = true
+        let tx: view std.bytes.Bytes = w.conns[id].tx
+        Native.ring_send(w.ring, w.conns[id].fd, id.to_u32(), tx.view_range(w.conns[id].sent, tx.len()))
+        return
+    }
+    let done: std.bytes.Bytes = std.mem.replace(mut w.conns[id].tx, std.bytes.Bytes.new())
+    if done.cap() <= SPARE_BYTES && w.spare.len() < SPARE_COUNT {
+        done.clear()
+        w.spare.push(move done)
+    }
+    if w.conns[id].closing { ring_drop(mut w, id) }
+    else if w.conns[id].paused || w.conns[id].fresh { ring_held(mut w, id) }
+    else { ring_flush(mut w, id) }
+}
+
+/// `polled` is room for epoll's events.
+priv fn ring_loop<S>(mut w: Worker<S>, o: Options, mut polled: Vec<u32>) needs { Native } {
+    if w.on.tls != 0 { Native.ring_poll(w.ring, w.ep) }
+    let clear_paused: bool = false
+    let events: Vec<u64> = Vec.filled(1024, 0)
+    while !Native.stopping() {
+        let n: i32 = Native.ring_wait(w.ring, mut events, if w.again.is_empty() { 1000 } else { 0 })
+        if n < 0 { return }
+        let before: i64 = w.second
+        tick(mut w, o)
+        if clear_paused && w.second != before { clear_paused = false; Native.ring_accept(w.ring, w.on.clear) }
+        let sealed: bool = !w.again.is_empty()
+        for i in 0..n.to_u64() {
+            let kind: u64 = events[2 * i] >> 32
+            let id: u64 = events[2 * i] & 0xffff_ffff
+            let flags: u64 = events[2 * i + 1] >> 32
+            let low: i64 = (events[2 * i + 1] & 0xffff_ffff).to_i64()
+            let res: i64 = if low > 0x7fff_ffff { low - 0x1_0000_0000 } else { low }
+            if kind == RING_RECV { ring_received(mut w, id, res, flags) }
+            else if kind == RING_SEND { ring_sent(mut w, id, res) }
+            else if kind == RING_ACCEPT {
+                if res >= 0 { ring_accepted(mut w, res.to_i32()) }
+                // Out of descriptors, most likely: try again at the next second.
+                if flags & RING_MORE == 0 { clear_paused = true }
+            } else if kind == RING_POLL {
+                sealed = true
+                if flags & RING_MORE == 0 { Native.ring_poll(w.ring, w.ep) }
+            }
+        }
+        // The ring reports new epoll events once, so take all there are.
+        while sealed { sealed = poll_epoll(mut w, 0, o, mut polled) == EPOLL_BATCH.to_i32() }
+    }
+}

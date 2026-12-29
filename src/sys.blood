@@ -1,4 +1,4 @@
-/// The calls into `native/akhal.c`. Descriptors are raw because a worker keeps them in its own
+/// The calls into `native/`. Descriptors are raw because a worker keeps them in its own
 /// table and closes each one once.
 namespace akhal
 
@@ -13,6 +13,16 @@ pub extern service Native {
     priv fn epoll_add(ep: i32, fd: i32, token: u32, edge: bool) -> i32 = "akhal_epoll_add"
     priv fn epoll_del(ep: i32, fd: i32) = "akhal_epoll_del"
     priv fn epoll_wait(ep: i32, mut out: [u32], timeout_ms: i32) -> i32 = "akhal_epoll_wait"
+    priv fn set_nonblocking(fd: i32, on: bool) = "akhal_set_nonblocking"
+    priv fn ring_new() -> u64 = "akhal_ring_new"
+    priv fn ring_accept(ring: u64, listener: i32) = "akhal_ring_accept"
+    priv fn ring_poll(ring: u64, fd: i32) = "akhal_ring_poll"
+    priv fn ring_recv(ring: u64, fd: i32, id: u32) = "akhal_ring_recv"
+    priv fn ring_send(ring: u64, fd: i32, id: u32, buf: [u8]) = "akhal_ring_send"
+    priv fn ring_cancel_recv(ring: u64, id: u32) = "akhal_ring_cancel_recv"
+    priv fn ring_close(ring: u64, fd: i32, id: u32, receiving: bool, sending: bool) = "akhal_ring_close"
+    priv fn ring_wait(ring: u64, mut out: [u64], timeout_ms: i32) -> i32 = "akhal_ring_wait"
+    priv fn ring_take(ring: u64, slot: u32, mut out: [u8]) = "akhal_ring_take"
     priv fn now_ms() -> i64 = "akhal_now_ms"
     priv fn unix_seconds() -> i64 = "akhal_unix_seconds"
     priv fn supervise_begin() = "akhal_supervise_begin"

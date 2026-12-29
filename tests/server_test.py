@@ -1,8 +1,13 @@
-"""Drives a built `live.main` over real sockets: python3 tests/server_test.py /path/to/live"""
+"""Drives a built `live.main` over real sockets: python3 tests/server_test.py /path/to/live
+
+ENGINE=epoll tests the epoll engine; without it the server must be on io_uring. PORT moves both ports.
+"""
 import io, os, select, signal, socket, ssl, subprocess, sys, tempfile, time, unittest
 
 BIN = os.path.abspath(sys.argv.pop(1))
-PORT, TLS_PORT = 18190, 18191
+PORT = int(os.environ.get("PORT", 18190))
+TLS_PORT = PORT + 1
+ENGINE = os.environ.get("ENGINE", "io_uring")
 
 
 def setUpModule():
@@ -24,6 +29,21 @@ def tearDownModule():
     proc.send_signal(signal.SIGTERM)
     assert proc.wait(5) == 0
     tmp.cleanup()
+
+
+def worker():
+    with open(f"/proc/{proc.pid}/task/{proc.pid}/children") as f:
+        return f.read().strip()
+
+
+def links():
+    folder = f"/proc/{worker()}/fd"
+    return [os.readlink(f"{folder}/{fd}") for fd in os.listdir(folder)]
+
+
+class Setup(unittest.TestCase):
+    def test_engine(self):
+        self.assertEqual(any("io_uring" in link for link in links()), ENGINE != "epoll")
 
 
 def post(body, close=False):
@@ -101,6 +121,31 @@ class Plain(unittest.TestCase):
         s.sendall(b"GET /big HTTP/1.1\r\nHost: a\r\n\r\n" * 200)
         time.sleep(0.5)
         self.assertTrue(talk(s, b"", 200) == [(200, b"x" * 100_000)] * 200)
+
+    def test_a_client_that_never_reads_is_held_back(self):
+        s, one, sent = self.connect(), post(b"y" * 50_000), 0
+        s.settimeout(1)
+        wire = memoryview(one * 800)
+        with self.assertRaises(TimeoutError):
+            while sent < len(wire):
+                sent += s.send(wire[sent:sent + 16384])
+        # What it did send is still answered. A TLS write that timed out must be repeated as it was.
+        rest = len(one) - sent % len(one)
+        count = (sent + rest) // len(one)
+        replies = talk(s, bytes(wire[sent:sent + max(rest, 16384)]), count)
+        self.assertTrue(replies[:count] == [(200, b"y" * 50_000)] * count)
+
+    def test_clients_that_vanish(self):
+        before = worker()
+        for i in range(200):
+            s = self.connect()
+            s.sendall(b"GET /big HTTP/1.1\r\nHost: a\r\n\r\n" * (i % 20) + b"GET /b")
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, b"\1\0\0\0\0\0\0\0")
+            s.close()
+        self.assertTrue(talk(self.connect(), post(b"alive"), 1) == [(200, b"alive")])
+        time.sleep(0.5)
+        self.assertLess(len(links()), 40)
+        self.assertEqual(worker(), before, "the worker died")
 
     def test_reply_after_the_client_stops_sending(self):
         s = self.connect()

@@ -4,6 +4,14 @@
 /// worker had; the supervisor starts another in its place.
 namespace akhal
 
+/// How a worker waits for the network.
+@derive(Copy, Eq, Show)
+pub enum Engine {
+    /// io_uring where the kernel has it (6.1 or newer) and allows it, epoll elsewhere.
+    Auto,
+    Epoll,
+}
+
 pub struct Options {
     /// Address to listen on: every IPv4 address by default.
     pub host: str = "0.0.0.0",
@@ -14,6 +22,7 @@ pub struct Options {
     pub tls_port: u16 = 0,
     pub cert: str = "",
     pub key: str = "",
+    pub engine: Engine = .Auto,
     pub max_body: u64 = MAX_BODY,
     pub backlog: i32 = 4096,
     /// How long a connection may sit without a request, and how long one request may take to arrive.
@@ -41,6 +50,7 @@ priv const SEALED: u32 = 1
 priv const FIRST_CONN: u32 = 2
 /// Reads one connection gets before the others have their turn.
 priv const TURNS: u64 = 16
+priv const EPOLL_BATCH: u64 = 512
 
 priv struct Conn {
     fd: i32 = -1,
@@ -61,9 +71,15 @@ priv struct Conn {
     /// Response bytes the socket did not take, from `sent` on.
     tx: std.bytes.Bytes,
     sent: u64 = 0,
+    // The rest is for connections on io_uring.
+    on_ring: bool = false,
+    receiving: bool = false,
+    sending: bool = false,
+    /// `held` got more bytes during a send.
+    fresh: bool = false,
 }
 
-priv fn Conn.new(fd: i32, ssl: u64, now: i64) -> Conn {
+priv fn new_conn(fd: i32, ssl: u64, now: i64) -> Conn {
     Conn { fd, ssl, since: now, held: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new() }
 }
 
@@ -79,18 +95,34 @@ priv struct Worker<S> {
     /// Connections that used up their turns with input left.
     again: Vec<u32>,
     now: i64,
+    /// False while the process is out of descriptors.
+    accepting: bool,
+    /// The wall-clock second `c.date` is for.
+    second: i64,
     max_body: u64,
+    /// The io_uring, or 0.
+    ring: u64,
+    /// Empty buffers for the next sends on the ring.
+    spare: Vec<std.bytes.Bytes>,
 }
 
 priv fn Worker.drop_conn<S>(mut w: Worker<S>, id: u64, clean: bool) needs { Native } {
     let fd: i32 = w.conns[id].fd
     if fd < 0 { return }
+    if w.conns[id].on_ring { ring_drop(mut w, id); return }
     if w.conns[id].ssl != 0 { Native.tls_close(w.conns[id].ssl, clean) }
     let queued: bool = w.conns[id].queued
-    w.conns[id] = Conn.new(-1, 0, 0)
+    w.conns[id] = new_conn(-1, 0, 0)
     // A slot still in `again` is reused only after that list has let go of it.
     if queued { w.conns[id].queued = true } else { w.free.push(id.to_u32()) }
     Native.close(fd)
+}
+
+/// Puts a connection in a free slot.
+priv fn place<S>(mut w: Worker<S>, move conn: Conn) -> u64 {
+    let id: u64 = ((try w.free.pop()).ok() ?? w.conns.len().to_u32()).to_u64()
+    if id == w.conns.len() { w.conns.push(move conn) } else { w.conns[id] = move conn }
+    id
 }
 
 /// Takes waiting connections. False when the process is out of descriptors.
@@ -100,10 +132,9 @@ priv fn Worker.accept_all<S>(mut w: Worker<S>, listener: i32, tls: u64) -> bool 
         if fd < 0 { return fd.to_i64() == AGAIN }
         let ssl: u64 = if tls != 0 { Native.tls_open(tls, fd) } else { 0 }
         if tls != 0 && ssl == 0 { Native.close(fd); continue }
-        let conn: Conn = Conn.new(fd, ssl, w.now)
-        let id: u32 = (try w.free.pop()).ok() ?? w.conns.len().to_u32()
-        if id.to_u64() == w.conns.len() { w.conns.push(move conn) } else { w.conns[id.to_u64()] = move conn }
-        if Native.epoll_add(w.ep, fd, id + FIRST_CONN, true) < 0 { w.drop_conn(id.to_u64(), false) }
+        let conn: Conn = new_conn(fd, ssl, w.now)
+        let id: u64 = place(mut w, move conn)
+        if Native.epoll_add(w.ep, fd, id.to_u32() + FIRST_CONN, true) < 0 { w.drop_conn(id, false) }
     }
     true
 }
@@ -121,10 +152,10 @@ priv fn Worker.drain<S>(mut w: Worker<S>, id: u64) -> bool needs { Native } {
         if n == AGAIN { return false }
         if n < 0 { w.drop_conn(id, false); return false }
         w.conns[id].sent += n.to_u64()
+        w.conns[id].since = w.now
     }
     w.conns[id].tx = std.bytes.Bytes.new()
     w.conns[id].sent = 0
-    w.conns[id].since = w.now
     if w.conns[id].closing { w.drop_conn(id, true); return false }
     true
 }
@@ -147,6 +178,28 @@ priv fn Worker.flush<S>(mut w: Worker<S>, id: u64) -> bool needs { Native } {
     if at < len { return false }
     if w.conns[id].closing { w.drop_conn(id, true); return false }
     true
+}
+
+/// Answers the requests in `c.rx[0..have]` and keeps what is left of them. `own` says that `c.rx`
+/// is the connection's buffer, swapped in; it is swapped back here.
+priv fn digest<S>(mut w: Worker<S>, id: u64, have: u64, own: bool) {
+    let fed: Fed = feed(mut w.c, have, w.max_body)
+    w.conns[id].paused = fed.after is .Paused
+    if fed.after is .Close { w.conns[id].closing = true }
+    let left: u64 = have - fed.used
+    if left == 0 {
+        if own { std.mem.swap(mut w.c.rx, mut w.conns[id].held); w.conns[id].held = std.bytes.Bytes.new() }
+        w.conns[id].since = w.now
+    } else if own {
+        if fed.used > 0 { w.c.rx.copy_within(0, fed.used, left); w.conns[id].since = w.now }
+        std.mem.swap(mut w.c.rx, mut w.conns[id].held)
+    } else {
+        let keep: std.bytes.Bytes = std.bytes.Bytes.with_capacity(left)
+        keep.push_bytes(w.c.rx.view_range(fed.used, have))
+        w.conns[id].held = move keep
+        w.conns[id].since = w.now
+    }
+    w.conns[id].have = left
 }
 
 /// Reads, answers and sends until the socket has nothing more or takes nothing more. Events are
@@ -175,23 +228,7 @@ priv fn Worker.ready<S>(mut w: Worker<S>, id: u64) needs { Native } {
             // OpenSSL has more in hand.
             drained = ssl == 0 && have < room && !w.conns[id].hup
         }
-        let fed: Fed = feed(mut w.c, have, w.max_body)
-        w.conns[id].paused = fed.after is .Paused
-        if fed.after is .Close { w.conns[id].closing = true }
-        let left: u64 = have - fed.used
-        if left == 0 {
-            if own { std.mem.swap(mut w.c.rx, mut w.conns[id].held); w.conns[id].held = std.bytes.Bytes.new() }
-            w.conns[id].since = w.now
-        } else if own {
-            if fed.used > 0 { w.c.rx.copy_within(0, fed.used, left); w.conns[id].since = w.now }
-            std.mem.swap(mut w.c.rx, mut w.conns[id].held)
-        } else {
-            let keep: std.bytes.Bytes = std.bytes.Bytes.with_capacity(left)
-            keep.push_bytes(w.c.rx.view_range(fed.used, have))
-            w.conns[id].held = move keep
-            w.conns[id].since = w.now
-        }
-        w.conns[id].have = left
+        digest(mut w, id, have, own)
         if !w.flush(id) { return }
         if drained && !w.conns[id].paused { return }
     }
@@ -208,60 +245,80 @@ priv fn Worker.sweep<S>(mut w: Worker<S>, idle_ms: i64, request_ms: i64) needs {
     }
 }
 
+/// Keeps the clock, and once a second the `Date` line and the timeouts.
+priv fn tick<S>(mut w: Worker<S>, o: Options) needs { Native } {
+    w.now = Native.now_ms()
+    let wall: i64 = Native.unix_seconds()
+    if wall == w.second { return }
+    w.second = wall
+    w.c.date = date_line(wall)
+    w.sweep(o.idle_ms.to_i64(), o.request_ms.to_i64())
+    if !w.accepting {
+        w.accepting = true
+        w.epoll_listen()
+    }
+}
+
+/// Watches the listeners that epoll serves.
+priv fn Worker.epoll_listen<S>(mut w: Worker<S>) needs { Native } {
+    if w.ring == 0 { let _ = Native.epoll_add(w.ep, w.on.clear, CLEAR, false) }
+    if w.on.tls != 0 { let _ = Native.epoll_add(w.ep, w.on.sealed, SEALED, false) }
+}
+
+/// Waits for epoll and handles what it reports. The number of events, negative when epoll fails.
+priv fn poll_epoll<S>(mut w: Worker<S>, timeout_ms: i32, o: Options, mut events: Vec<u32>) -> i32 needs { Native } {
+    let n: i32 = Native.epoll_wait(w.ep, mut events, timeout_ms)
+    if w.ring == 0 { tick(mut w, o) }
+    for i in 0..std.num.max(n, 0).to_u64() {
+        let token: u32 = events[i] & 0x7fff_ffff
+        if token >= FIRST_CONN {
+            let id: u64 = (token - FIRST_CONN).to_u64()
+            // Closed earlier in this batch.
+            if w.conns[id].fd < 0 { continue }
+            if events[i] & HUNG_UP != 0 { w.conns[id].hup = true }
+            w.ready(id)
+        } else {
+            let ok: bool = if token == CLEAR { w.accept_all(w.on.clear, 0) } else { w.accept_all(w.on.sealed, w.on.tls) }
+            if !ok && w.accepting {
+                // Out of descriptors: leave the queue alone until the next second.
+                w.accepting = false
+                if w.ring == 0 { Native.epoll_del(w.ep, w.on.clear) }
+                if w.on.tls != 0 { Native.epoll_del(w.ep, w.on.sealed) }
+            }
+        }
+    }
+    if !w.again.is_empty() {
+        let turn: Vec<u32> = std.mem.replace(mut w.again, [])
+        for id in turn {
+            let i: u64 = id.to_u64()
+            w.conns[i].queued = false
+            if w.conns[i].fd < 0 { w.free.push(id) } else { w.ready(i) }
+        }
+    }
+    n
+}
+
 /// One worker, until its process is told to stop.
 priv fn work<S>(move c: Ctx<S>, on: Listeners, o: Options) needs { Native } {
     let ep: i32 = Native.epoll_new()
     if ep < 0 { return }
+    let ring: u64 = if o.engine == .Auto { Native.ring_new() } else { 0 }
     let w: Worker<S> = Worker {
-        c, ep, on, conns: [], free: [], again: [], now: Native.now_ms(), max_body: o.max_body,
+        c, ep, on, conns: [], free: [], again: [], now: Native.now_ms(), second: 0, max_body: o.max_body,
+        accepting: true, ring, spare: [],
     }
     w.c.rx = std.bytes.Bytes.zeroed(RECV_BYTES)
-    let _ = Native.epoll_add(ep, on.clear, CLEAR, false)
-    if on.tls != 0 { let _ = Native.epoll_add(ep, on.sealed, SEALED, false) }
-    let accepting: bool = true
-    let second: i64 = 0
-    let events: Vec<u32> = Vec.filled(512, 0)
+    // io_uring wants a blocking listener, and a respawned worker may differ from the last one.
+    Native.set_nonblocking(on.clear, ring == 0)
+    w.epoll_listen()
+    let events: Vec<u32> = Vec.filled(EPOLL_BATCH, 0)
+    if ring != 0 {
+        Native.ring_accept(ring, on.clear)
+        ring_loop(mut w, o, mut events)
+        return
+    }
     while !Native.stopping() {
-        let n: i32 = Native.epoll_wait(ep, mut events, if w.again.is_empty() { 1000 } else { 0 })
-        if n < 0 { return }
-        w.now = Native.now_ms()
-        let wall: i64 = Native.unix_seconds()
-        if wall != second {
-            second = wall
-            w.c.date = date_line(wall)
-            w.sweep(o.idle_ms.to_i64(), o.request_ms.to_i64())
-            if !accepting {
-                accepting = true
-                let _ = Native.epoll_add(ep, on.clear, CLEAR, false)
-                if on.tls != 0 { let _ = Native.epoll_add(ep, on.sealed, SEALED, false) }
-            }
-        }
-        for i in 0..n.to_u64() {
-            let token: u32 = events[i] & 0x7fff_ffff
-            if token >= FIRST_CONN {
-                let id: u64 = (token - FIRST_CONN).to_u64()
-                // Closed earlier in this batch.
-                if w.conns[id].fd < 0 { continue }
-                if events[i] & HUNG_UP != 0 { w.conns[id].hup = true }
-                w.ready(id)
-            } else {
-                let ok: bool = if token == CLEAR { w.accept_all(on.clear, 0) } else { w.accept_all(on.sealed, on.tls) }
-                if !ok && accepting {
-                    // Out of descriptors: leave the queue alone until the next second.
-                    accepting = false
-                    Native.epoll_del(ep, on.clear)
-                    if on.tls != 0 { Native.epoll_del(ep, on.sealed) }
-                }
-            }
-        }
-        if !w.again.is_empty() {
-            let turn: Vec<u32> = std.mem.replace(mut w.again, [])
-            for id in turn {
-                let i: u64 = id.to_u64()
-                w.conns[i].queued = false
-                if w.conns[i].fd < 0 { w.free.push(id) } else { w.ready(i) }
-            }
-        }
+        if poll_epoll(mut w, if w.again.is_empty() { 1000 } else { 0 }, o, mut events) < 0 { return }
     }
 }
 

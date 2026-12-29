@@ -111,6 +111,7 @@ void akhal_supervise_begin(void) {
     sa.sa_handler = on_stop;  // no SA_RESTART: waitpid and epoll_wait must return
     sigaction(SIGTERM, &sa, NULL);
     sigaction(SIGINT, &sa, NULL);
+    signal(SIGPIPE, SIG_IGN);  // OpenSSL writes with write(), which raises it when the peer has gone
 }
 
 bool akhal_stopping(void) { return stopping != 0; }
