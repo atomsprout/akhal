@@ -197,7 +197,24 @@ pub fn Ctx.number<S>(mut c: Ctx<S>, status: u16, value: i64) {
 
 /// Answers with `value` as JSON.
 pub fn Ctx.send<S, T: std.Json>(mut c: Ctx<S>, status: u16, value: T) {
-    c.bytes(status, "application/json", std.json.encode<T>(value))
+    c.bytes(status, "application/json", "")
+    push_json(mut c.out_body, value)
+}
+
+/// Writes `value` straight into `out`. The encoder reports how much room it needed, so a value
+/// that does not fit is encoded a second time, and the buffer then stays that large.
+priv fn push_json<T: std.Json>(mut out: std.bytes.Bytes, value: T) {
+    let from: u64 = out.len()
+    let room: u64 = std.num.max(out.cap() - from, 512)
+    loop (size: u64 = room) {
+        // Zeroed, so an encoder that skips bytes cannot reveal an earlier response.
+        out.truncate(from)
+        out.resize(from + size, 0)
+        let need: u64 = 0
+        std.Json.to_json(value, mut out.slice_mut(from, from + size), mut need)
+        if need <= size { out.truncate(from + need); break }
+        continue(need)
+    }
 }
 
 /// Answers with `body` of media type `kind`. A `kind` that is no valid header value is dropped.

@@ -1,0 +1,38 @@
+/// Time for parsing, routing, running and framing one request. It includes two copies of the bytes
+/// that `Ctx.exchange` makes and the server does not, so the numbers are upper bounds.
+namespace layers
+
+struct Nothing {}
+
+fn sum(mut c: akhal.Ctx<Nothing>) {
+    if c.query_i64("a") is .Some(a) { if c.query_i64("b") is .Some(b) { c.number(200, a + b) } }
+}
+
+fn pass(mut c: akhal.Ctx<Nothing>) { c.next() }
+
+fn measure(routes: u64, layers: u64) needs { std.sys.Clock, std.sys.Stdio } {
+    let r: akhal.Routes<Nothing> = akhal.routes()
+    for _i in 0..layers { r.wrap(pass) }
+    r.get("/baseline11", sum)
+    for i in 1..routes { r.get("/r$i/{id}/x", sum) }
+    let c: akhal.Ctx<Nothing> = try { akhal.build(Nothing {}, r)? } catch { _ => { std.sys.Stdio.eprintln("bad routes"); return } }
+    let wire: str = "GET /baseline11?a=13&b=42 HTTP/1.1\r\nHost: a\r\n\r\n".repeat(1000)
+    let best: u64 = 1_000_000_000
+    for _i in 0..300 {
+        let from: u64 = std.sys.Clock.now()
+        let reply: str = c.exchange(wire)
+        let ns: u64 = std.sys.Clock.now() - from
+        if reply.len() < 100_000 { std.sys.Stdio.eprintln("short reply"); return }
+        best = std.num.min(best, ns)
+    }
+    std.sys.Stdio.eprintln("$routes routes, $layers middleware: ${best / 1000} ns per request")
+}
+
+pub fn main() {
+    provide { std.sys.Host } {
+        measure(1, 0)
+        measure(1, 1)
+        measure(1, 10)
+        measure(500, 1)
+    }
+}

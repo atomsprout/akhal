@@ -1,0 +1,5 @@
+/// What Akhal itself costs per request, without sockets.
+Package {
+    name: "layers"
+    deps: [Dep { name: "akhal", allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }]
+}

@@ -153,3 +153,13 @@ test "integers are read strictly" {
     assert parse_i64("").is_none() && parse_i64("-").is_none() && parse_i64("4x").is_none()
     assert parse_i64("1234567890123456789").is_none()
 }
+
+test "a JSON response of any size is whole" {
+    for n in [0u64, 1, 100, 5000] {
+        let out: std.bytes.Bytes = std.bytes.Bytes.new()
+        out.push_str("x")
+        let v: Vec<u64> = Vec.filled(n, 7)
+        push_json(mut out, v)
+        assert out.to_str()? == "x${std.json.encode(v)}"
+    }
+}

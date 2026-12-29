@@ -1,0 +1,33 @@
+namespace live
+
+struct State { served: u64 }
+
+fn echo(mut c: akhal.Ctx<State>) {
+    let body: Vec<u8> = c.body().to_vec()
+    c.bytes(200, "application/octet-stream", body)
+}
+
+fn big(mut c: akhal.Ctx<State>) { c.text(200, "x".repeat(100_000)) }
+
+/// Traps, as an out-of-range index in a handler would.
+fn trap(mut c: akhal.Ctx<State>) {
+    let none: Vec<u16> = []
+    let at: u64 = c.state.served
+    c.set_status(none[at])
+}
+
+fn env(name: str) -> u16 needs { std.sys.Env } { (std.num.parse_u64(std.sys.Env.var(name) ?? "0") ?? 0).to_u16() }
+
+pub fn main() -> u8 {
+    let r: akhal.Routes<State> = akhal.routes()
+    r.post("/echo", echo)
+    r.get("/big", big)
+    r.get("/trap", trap)
+    provide { std.sys.Host, akhal.Native } {
+        let o: akhal.Options = akhal.Options {
+            port: env("PORT"), tls_port: env("TLS_PORT"), workers: 1, request_ms: 2_000, idle_ms: 4_000,
+            cert: std.sys.Env.var("CERT") ?? "", key: std.sys.Env.var("KEY") ?? "",
+        }
+        try { akhal.serve(State { served: 0 }, r, o)?; 0 } catch { e => { std.sys.Stdio.eprintln("live: $e"); 1 } }
+    }
+}
