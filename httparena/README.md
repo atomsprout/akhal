@@ -15,10 +15,11 @@
 
 - **Type `experimental`**: Akhal has no production use to point to.
 - **Mode `tuned`**: Blood 0.0.26 is pre-alpha, and Akhal is pinned to a commit because it has no
-  stable release. The settings are Akhal's defaults.
+  stable release. The settings are Akhal's defaults, apart from the allocator.
 - **CPU affinity**: Akhal starts one worker per CPU it may use and pins each to its own.
 - **TLS** is OpenSSL. **JSON** is `std.json`, from Blood's standard library.
-- **Compression** is Google's brotli at quality 3 and zlib at level 5, Akhal's defaults.
+- **Compression** is gzip by libdeflate at level 1, Akhal's default.
+- **Allocator**: the image preloads mimalloc in place of the C library's.
 
 ## Files
 

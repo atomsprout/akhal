@@ -67,7 +67,7 @@ fn reorder(move v: std.json.Value, k: u64) -> std.json.Value {
     match move v {
         .List { items } => {
             let n: u64 = items.len()
-            for i in 0..n { items[i] = reorder(std.mem.replace(mut items[i], .Null), k) }
+            for i in 0..n { if nested(items[i]) { items[i] = reorder(std.mem.replace(mut items[i], .Null), k) } }
             if n > 1 {
                 // The whole array reversed and then rotated right by `r` is the first `r` elements and the
                 // rest, each reversed where they are.
@@ -78,12 +78,14 @@ fn reorder(move v: std.json.Value, k: u64) -> std.json.Value {
             .List { items }
         },
         .Object { keys, values } => {
-            for i in 0..values.len() { values[i] = reorder(std.mem.replace(mut values[i], .Null), k) }
+            for i in 0..values.len() { if nested(values[i]) { values[i] = reorder(std.mem.replace(mut values[i], .Null), k) } }
             .Object { keys, values }
         },
         other => other,
     }
 }
+
+fn nested(v: std.json.Value) -> bool { v is .List { .. } || v is .Object { .. } }
 
 fn reverse(mut b: buf<std.json.Value>, from: u64, to: u64) {
     let i: u64 = from

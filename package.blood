@@ -11,7 +11,7 @@ Package {
         linux: Link {
             c_sources: ["native/akhal.c", "native/ring.c", "native/compress.c"]
             c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2"]
-            libs: ["ssl", "crypto", "uring", "brotlienc", "z"]
+            libs: ["ssl", "crypto", "uring", "deflate"]
         }
     }
 }

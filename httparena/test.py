@@ -152,9 +152,6 @@ class Entry(unittest.TestCase):
                 self.assertEqual(h["Content-Type"], "application/json")
                 if coding is None:
                     self.assertIsNone(h["Content-Encoding"])
-                elif "br" in coding:
-                    self.assertEqual(h["Content-Encoding"], "br")
-                    d = subprocess.run(["curl", "-sk", "--compressed", "-H", "Accept-Encoding: br", f"http{'s' if tls else ''}://localhost:808{int(tls)}/json/{n}?m={m}"], capture_output=True).stdout
                 else:
                     self.assertEqual(h["Content-Encoding"], "gzip")
                     d = gzip.decompress(d)

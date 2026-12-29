@@ -42,6 +42,8 @@ pub struct Ctx<S> {
     /// The handler set `Content-Encoding` itself.
     priv encoded: bool,
     priv packed: std.bytes.Bytes,
+    /// Room for a JSON body like the last one.
+    priv json_room: u64,
     /// What `after` asked for.
     priv then: Option<fn(mut Ctx<S>)>,
     priv wait_ms: u64,
@@ -207,21 +209,20 @@ pub fn Ctx.number<S>(mut c: Ctx<S>, status: u16, value: i64) {
 /// Answers with `value` as JSON.
 pub fn Ctx.send<S, T: std.Json>(mut c: Ctx<S>, status: u16, value: T) {
     c.bytes(status, "application/json", "")
-    push_json(mut c.out_body, value)
+    push_json(mut c.out_body, value, mut c.json_room)
 }
 
 /// Writes `value` straight into `out`. The encoder reports how much room it needed, so a value
-/// that does not fit is encoded a second time, and the buffer then stays that large.
-priv fn push_json<T: std.Json>(mut out: std.bytes.Bytes, value: T) {
+/// that does not fit in `room` is encoded a second time, and `room` follows the last size.
+priv fn push_json<T: std.Json>(mut out: std.bytes.Bytes, value: T, mut room: u64) {
     let from: u64 = out.len()
-    let room: u64 = std.num.max(out.cap() - from, 512)
     loop (size: u64 = room) {
         // Zeroed, so an encoder that skips bytes cannot reveal an earlier response.
         out.truncate(from)
         out.resize(from + size, 0)
         let need: u64 = 0
         std.Json.to_json(value, mut out.slice_mut(from, from + size), mut need)
-        if need <= size { out.truncate(from + need); break }
+        if need <= size { out.truncate(from + need); room = std.num.max(need + need / 4, 512); break }
         continue(need)
     }
 }

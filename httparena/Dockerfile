@@ -1,7 +1,7 @@
 FROM ubuntu:24.04 AS build
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates clang-18 curl git lld-18 \
-        libbrotli-dev libssl-dev liburing-dev zlib1g-dev \
+        libdeflate-dev libssl-dev liburing-dev \
     && rm -rf /var/lib/apt/lists/* \
     && ln -s /usr/bin/clang-18 /usr/local/bin/clang \
     && ln -s /usr/bin/ld.lld-18 /usr/local/bin/ld.lld
@@ -23,8 +23,9 @@ RUN blood build arena.main --opt 3 --lto full -o /arena
 
 FROM ubuntu:24.04
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends libbrotli1 libssl3t64 liburing2 zlib1g \
+    && apt-get install -y --no-install-recommends libdeflate0 libmimalloc2.0 libssl3t64 liburing2 \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=build /arena /arena
+ENV LD_PRELOAD=libmimalloc.so.2
 EXPOSE 8080 8081
 ENTRYPOINT ["/arena"]

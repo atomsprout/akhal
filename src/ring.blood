@@ -1,14 +1,13 @@
-/// The io_uring event loop. It serves plain connections itself; HTTPS stays on epoll, whose own
-/// descriptor the ring watches, because OpenSSL reads and writes the socket.
+/// The io_uring event loop. OpenSSL gets the received bytes and hands back the ones to send, so
+/// HTTPS connections take the same path as plain ones.
 ///
 /// A connection has at most one receive and one send with the kernel. Its slot is reused only
 /// once both have had their last event, and the bytes of a send stay in `Conn.tx` until then.
 namespace akhal
 
 priv const RING_ACCEPT: u64 = 1
-priv const RING_POLL: u64 = 2
-priv const RING_RECV: u64 = 3
-priv const RING_SEND: u64 = 4
+priv const RING_RECV: u64 = 2
+priv const RING_SEND: u64 = 3
 /// Completion flag: the multishot request goes on.
 priv const RING_MORE: u64 = 2
 priv const ENOBUFS: i64 = -105
@@ -28,6 +27,7 @@ priv fn settle<S>(mut w: Worker<S>, id: u64) {
 
 priv fn ring_drop<S>(mut w: Worker<S>, id: u64) needs { Native } {
     unpark(mut w, id)
+    if w.conns[id].ssl != 0 { Native.tls_close(w.conns[id].ssl, false); w.conns[id].ssl = 0 }
     Native.ring_close(w.ring, w.conns[id].fd, id.to_u32(), w.conns[id].receiving, w.conns[id].sending)
     w.conns[id].fd = -1
     settle(mut w, id)
@@ -38,15 +38,39 @@ priv fn ring_receive<S>(mut w: Worker<S>, id: u64) needs { Native } {
     Native.ring_recv(w.ring, w.conns[id].fd, id.to_u32())
 }
 
-priv fn ring_accepted<S>(mut w: Worker<S>, fd: i32) needs { Native } {
-    let conn: Conn = new_conn(fd, 0, w.now)
+priv fn ring_accepted<S>(mut w: Worker<S>, fd: i32, tls: u64) needs { Native } {
+    let ssl: u64 = if tls != 0 { Native.tls_join(tls) } else { 0 }
+    if tls != 0 && ssl == 0 { Native.close(fd); return }
+    let conn: Conn = new_conn(fd, ssl, w.now)
     conn.on_ring = true
     let id: u64 = place(mut w, move conn)
     ring_receive(mut w, id)
 }
 
+/// Turns the responses in `c.out` into what OpenSSL wants sent, with whatever it wrote on its own.
+priv fn ring_seal<S>(mut w: Worker<S>, id: u64) needs { Native } {
+    let ssl: u64 = w.conns[id].ssl
+    let len: u64 = w.c.out.len()
+    let at: u64 = 0
+    while at < len {
+        let n: i64 = Native.tls_write(ssl, w.c.out.view_range(at, len))
+        if n <= 0 { w.conns[id].closing = true; break }
+        at += n.to_u64()
+    }
+    if w.conns[id].closing { Native.tls_goodbye(ssl) }
+    let n: u64 = Native.tls_pending()
+    w.c.out.clear()
+    // Written earlier, so numbered earlier.
+    w.c.out.push_bytes(w.conns[id].later)
+    w.conns[id].later.clear()
+    let from: u64 = w.c.out.len()
+    w.c.out.resize(from + n, 0)
+    Native.tls_collect(mut w.c.out.slice_mut(from, from + n))
+}
+
 /// Sends the responses in `c.out`, or ends the connection when it has nothing left to do.
 priv fn ring_flush<S>(mut w: Worker<S>, id: u64) needs { Native } {
+    if w.conns[id].ssl != 0 { ring_seal(mut w, id) }
     if w.c.out.is_empty() {
         if w.conns[id].parked != 0 { return }
         if w.conns[id].closing || w.conns[id].hup { ring_drop(mut w, id) }
@@ -69,25 +93,81 @@ priv fn ring_data<S>(mut w: Worker<S>, id: u64, slot: u32, n: u64) needs { Nativ
         return
     }
     let busy: bool = w.conns[id].sending || w.conns[id].parked != 0
+    if w.conns[id].ssl != 0 { ring_open(mut w, id, slot, n, busy); return }
     if have == 0 && !busy {
         Native.ring_take(w.ring, slot, mut w.c.rx.slice_mut(0, n))
         digest(mut w, id, n, false)
         ring_flush(mut w, id)
         return
     }
-    let size: u64 = w.conns[id].held.len()
-    if size < have + n { w.conns[id].held.resize(std.num.max(have + n, size * 2), 0) }
+    make_room(mut w.conns[id].held, have + n)
     Native.ring_take(w.ring, slot, mut w.conns[id].held.slice_mut(have, have + n))
     w.conns[id].have = have + n
-    if busy {
-        w.conns[id].fresh = true
-        // The peer sends faster than it reads: let TCP hold it back.
-        if have <= MAX_WAITING && have + n > MAX_WAITING && w.conns[id].receiving {
-            Native.ring_cancel_recv(w.ring, id.to_u32())
-        }
-    } else {
-        ring_held(mut w, id)
+    ring_more(mut w, id, have, busy)
+}
+
+/// `held` got more behind its first `had` bytes.
+priv fn ring_more<S>(mut w: Worker<S>, id: u64, had: u64, busy: bool) needs { Native } {
+    if !busy { ring_held(mut w, id); return }
+    w.conns[id].fresh = true
+    // The peer sends faster than it reads: let TCP hold it back.
+    if had <= MAX_WAITING && w.conns[id].have > MAX_WAITING && w.conns[id].receiving {
+        Native.ring_cancel_recv(w.ring, id.to_u32())
     }
+}
+
+priv fn make_room(mut b: std.bytes.Bytes, size: u64) {
+    if b.len() < size { b.resize(std.num.max(size, b.len() * 2), 0) }
+}
+
+/// Decrypts what arrived for an HTTPS connection and goes on with it.
+priv fn ring_open<S>(mut w: Worker<S>, id: u64, slot: u32, n: u64, busy: bool) needs { Native } {
+    let ssl: u64 = w.conns[id].ssl
+    let had: u64 = w.conns[id].have
+    let own: bool = had > 0 || busy
+    let have: u64 = had
+    let last: i64 = AGAIN
+    Native.tls_offer(w.ring, slot, n)
+    loop {
+        // One record holds 16 KiB at most.
+        if own {
+            make_room(mut w.conns[id].held, have + 16_384)
+            last = Native.tls_read(ssl, mut w.conns[id].held.slice_mut(have, have + 16_384))
+        } else {
+            make_room(mut w.c.rx, have + 16_384)
+            last = Native.tls_read(ssl, mut w.c.rx.slice_mut(have, have + 16_384))
+        }
+        if last <= 0 { break }
+        have += last.to_u64()
+    }
+    Native.ring_take(w.ring, slot, mut w.c.rx.slice_mut(0, 0))
+    if last == 0 { w.conns[id].hup = true }
+    if last < AGAIN {
+        // The alert that says why goes out if nothing else is on its way.
+        w.conns[id].closing = true
+        w.c.out.clear()
+        if busy { ring_drop(mut w, id) } else { ring_flush(mut w, id) }
+        return
+    }
+    if own {
+        w.conns[id].have = have
+        if have > had { ring_more(mut w, id, had, busy) }
+        else if !busy { ring_flush(mut w, id) }
+        else { ring_keep(mut w, id) }
+        if have > had && busy { ring_keep(mut w, id) }
+        return
+    }
+    if have > 0 { digest(mut w, id, have, false) }
+    ring_flush(mut w, id)
+}
+
+/// Keeps what OpenSSL wrote while a send was on its way, such as the answer to a key update.
+priv fn ring_keep<S>(mut w: Worker<S>, id: u64) needs { Native } {
+    let n: u64 = Native.tls_pending()
+    if n == 0 { return }
+    let had: u64 = w.conns[id].later.len()
+    w.conns[id].later.resize(had + n, 0)
+    Native.tls_collect(mut w.conns[id].later.slice_mut(had, had + n))
 }
 
 /// Answers the requests in `held`.
@@ -133,6 +213,13 @@ priv fn ring_sent<S>(mut w: Worker<S>, id: u64, res: i64) needs { Native } {
         Native.ring_send(w.ring, w.conns[id].fd, id.to_u32(), tx.view_range(w.conns[id].sent, tx.len()))
         return
     }
+    if !w.conns[id].later.is_empty() {
+        w.conns[id].tx = std.mem.replace(mut w.conns[id].later, std.bytes.Bytes.new())
+        w.conns[id].sent = 0
+        w.conns[id].sending = true
+        Native.ring_send(w.ring, w.conns[id].fd, id.to_u32(), w.conns[id].tx)
+        return
+    }
     let done: std.bytes.Bytes = std.mem.replace(mut w.conns[id].tx, std.bytes.Bytes.new())
     if done.cap() <= SPARE_BYTES && w.spare.len() < SPARE_COUNT {
         done.clear()
@@ -144,19 +231,24 @@ priv fn ring_sent<S>(mut w: Worker<S>, id: u64, res: i64) needs { Native } {
     else { ring_flush(mut w, id) }
 }
 
-/// `polled` is room for epoll's events.
-priv fn ring_loop<S>(mut w: Worker<S>, o: Options, mut polled: Vec<u32>) needs { Native } {
-    if w.on.tls != 0 { Native.ring_poll(w.ring, w.ep) }
-    let clear_paused: bool = false
+priv fn ring_loop<S>(mut w: Worker<S>, o: Options) needs { Native } {
+    let listeners: [i32; 2] = [w.on.clear, w.on.sealed]
+    let open: [bool; 2] = [false, w.on.tls == 0]
     let events: Vec<u64> = Vec.filled(1024, 0)
+    let before: i64 = -1
     while !Native.stopping() {
+        if w.second != before {
+            // At the start, and a second after running out of descriptors.
+            before = w.second
+            for i in 0u32..2 {
+                let k: u64 = i.to_u64()
+                if !open[k] { open[k] = true; Native.ring_accept(w.ring, listeners[k], i) }
+            }
+        }
         let n: i32 = Native.ring_wait(w.ring, mut events, nap(w))
         if n < 0 { return }
-        let before: i64 = w.second
         tick(mut w, o)
         run_timers(mut w)
-        if clear_paused && w.second != before { clear_paused = false; Native.ring_accept(w.ring, w.on.clear) }
-        let sealed: bool = !w.again.is_empty()
         for i in 0..n.to_u64() {
             let kind: u64 = events[2 * i] >> 32
             let id: u64 = events[2 * i] & 0xffff_ffff
@@ -166,15 +258,9 @@ priv fn ring_loop<S>(mut w: Worker<S>, o: Options, mut polled: Vec<u32>) needs {
             if kind == RING_RECV { ring_received(mut w, id, res, flags) }
             else if kind == RING_SEND { ring_sent(mut w, id, res) }
             else if kind == RING_ACCEPT {
-                if res >= 0 { ring_accepted(mut w, res.to_i32()) }
-                // Out of descriptors, most likely: try again at the next second.
-                if flags & RING_MORE == 0 { clear_paused = true }
-            } else if kind == RING_POLL {
-                sealed = true
-                if flags & RING_MORE == 0 { Native.ring_poll(w.ring, w.ep) }
+                if res >= 0 { ring_accepted(mut w, res.to_i32(), if id == 1 { w.on.tls } else { 0 }) }
+                if flags & RING_MORE == 0 { open[id] = false }
             }
         }
-        // The ring reports new epoll events once, so take all there are.
-        while sealed { sealed = poll_epoll(mut w, 0, o, mut polled) == EPOLL_BATCH.to_i32() }
     }
 }

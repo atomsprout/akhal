@@ -202,11 +202,12 @@ test "integers are read strictly" {
 
 test "a JSON response of any size is whole" {
     provide { Native } {
-        for n in [0u64, 1, 100, 5000] {
+        let room: u64 = 0
+    for n in [0u64, 1, 100, 5000, 3] {
             let out: std.bytes.Bytes = std.bytes.Bytes.new()
             out.push_str("x")
             let v: Vec<u64> = Vec.filled(n, 7)
-            push_json(mut out, v)
+            push_json(mut out, v, mut room)
             assert out.to_str()? == "x${std.json.encode(v)}"
         }
     }
@@ -235,25 +236,19 @@ test "timers come out in order" {
     assert heap.is_empty()
 }
 
-test "the coding follows Accept-Encoding" {
-    assert choose_coding("gzip, br") == .Brotli
-    assert choose_coding("GZIP") == .Gzip
-    assert choose_coding("br;q=0, gzip;q=0.5") == .Gzip
-    assert choose_coding("br;q=0.4,gzip;q=0.41") == .Gzip
-    assert choose_coding("br;q=0.000, identity, deflate") == .None
-    assert choose_coding("") == .None && choose_coding(",;,") == .None
+test "gzip follows Accept-Encoding" {
+    for yes in ["gzip, br", "GZIP", "br;q=0, gzip;q=0.5", "*", "*;q=0, gzip", "identity,gzip;q=0.001"] { assert takes_gzip(yes) }
+    for no in ["", ",;,", "br", "gzip;q=0", "gzip;q=0.000, *", "*;q=0", "gzip;q=x", "gzipped"] { assert !takes_gzip(no) }
 }
 
 test "a compressed response says so, and only when asked" {
     provide { Native } {
         let c: Ctx<Log> = demo()?
-        let br: std.bytes.Bytes = raw_exchange(mut c, "GET /long HTTP/1.1\r\nHost: a\r\nAccept-Encoding: gzip, br\r\n\r\n")
-        assert std.text.from_utf8_lossy(br).contains("Content-Encoding: br\r\n") && br.len() < 400
         let gz: std.bytes.Bytes = raw_exchange(mut c, "GET /long HTTP/1.1\r\nHost: a\r\nAccept-Encoding: gzip\r\n\r\n")
         assert std.text.from_utf8_lossy(gz).contains("Content-Encoding: gzip\r\n") && gz.len() < 400
         let raw: str = c.exchange(get("/long"))
         assert !raw.contains("Content-Encoding") && raw.contains("Vary: Accept-Encoding\r\n") && raw.len() > 1000
-        assert !c.exchange("GET /plain HTTP/1.1\r\nHost: a\r\nAccept-Encoding: br\r\n\r\n").contains("Content-Encoding")
+        assert !c.exchange("GET /plain HTTP/1.1\r\nHost: a\r\nAccept-Encoding: gzip\r\n\r\n").contains("Content-Encoding")
     }
 }
 

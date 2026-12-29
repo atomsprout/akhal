@@ -81,12 +81,6 @@ int32_t akhal_epoll_wait(int32_t ep, uint32_t *out, size_t cap, int64_t timeout_
     return n;
 }
 
-int64_t akhal_now_ms(void) {
-    struct timespec t;
-    clock_gettime(CLOCK_MONOTONIC_COARSE, &t);
-    return (int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
-}
-
 int64_t akhal_now_us(void) {
     struct timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);
@@ -182,6 +176,7 @@ uint64_t akhal_tls_new(const char *cert, const char *key) {
     SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION);
     SSL_CTX_set_options(ctx, SSL_OP_NO_RENEGOTIATION | SSL_OP_NO_COMPRESSION);
     SSL_CTX_set_mode(ctx, SSL_MODE_ENABLE_PARTIAL_WRITE | SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER | SSL_MODE_RELEASE_BUFFERS);
+    SSL_CTX_set_read_ahead(ctx, 1);  // one read for a whole record, not one for its header first
     SSL_CTX_set_alpn_select_cb(ctx, pick_http11, NULL);
     if (SSL_CTX_use_certificate_chain_file(ctx, cert) != 1 ||
         SSL_CTX_use_PrivateKey_file(ctx, key, SSL_FILETYPE_PEM) != 1 ||
@@ -199,6 +194,83 @@ uint64_t akhal_tls_open(uint64_t ctx, int32_t fd) {
     if (SSL_set_fd(ssl, fd) != 1) { SSL_free(ssl); return 0; }
     SSL_set_accept_state(ssl);
     return (uint64_t)(uintptr_t)ssl;
+}
+
+// On io_uring OpenSSL does not touch the socket. It reads the bytes of the one buffer offered last
+// and writes to `sealed`, which is one per worker: the caller collects it before it turns to
+// another connection.
+const uint8_t *akhal_ring_bytes(uint64_t ring, uint32_t id);
+
+static struct { const uint8_t *at; size_t len; } offered;
+static struct { uint8_t *at; size_t len, cap; } sealed;
+
+static int offered_read(BIO *b, char *out, int len) {
+    BIO_clear_retry_flags(b);
+    if (len <= 0) return 0;
+    if (!offered.len) { BIO_set_retry_read(b); return -1; }
+    size_t n = (size_t)len < offered.len ? (size_t)len : offered.len;
+    memcpy(out, offered.at, n);
+    offered.at += n;
+    offered.len -= n;
+    return (int)n;
+}
+
+static int sealed_write(BIO *b, const char *in, int len) {
+    BIO_clear_retry_flags(b);
+    if (len <= 0) return 0;
+    if (sealed.cap - sealed.len < (size_t)len) {
+        size_t cap = (sealed.len + (size_t)len) * 2;
+        uint8_t *p = realloc(sealed.at, cap);
+        if (!p) return -1;
+        sealed.at = p;
+        sealed.cap = cap;
+    }
+    memcpy(sealed.at + sealed.len, in, (size_t)len);
+    sealed.len += (size_t)len;
+    return len;
+}
+
+static long buffer_ctrl(BIO *b, int cmd, long num, void *ptr) {
+    (void)b; (void)num; (void)ptr;
+    return cmd == BIO_CTRL_FLUSH;
+}
+
+uint64_t akhal_tls_join(uint64_t ctx) {
+    static BIO_METHOD *how;
+    if (!how) {
+        how = BIO_meth_new(BIO_get_new_index() | BIO_TYPE_SOURCE_SINK, "akhal");
+        if (!how) return 0;
+        BIO_meth_set_read(how, offered_read);
+        BIO_meth_set_write(how, sealed_write);
+        BIO_meth_set_ctrl(how, buffer_ctrl);
+    }
+    SSL *ssl = SSL_new((SSL_CTX *)(uintptr_t)ctx);
+    BIO *b = ssl ? BIO_new(how) : NULL;
+    if (!b) { ERR_clear_error(); SSL_free(ssl); return 0; }
+    BIO_set_init(b, 1);
+    SSL_set_bio(ssl, b, b);
+    SSL_set_accept_state(ssl);
+    return (uint64_t)(uintptr_t)ssl;
+}
+
+// The bytes the next reads of `ssl` decrypt. Reading until AGAIN takes all of them.
+void akhal_tls_offer(uint64_t ring, uint32_t slot, uint64_t len) {
+    offered.at = akhal_ring_bytes(ring, slot);
+    offered.len = len;
+}
+
+uint64_t akhal_tls_pending(void) { return sealed.len; }
+
+void akhal_tls_collect(uint8_t *out, size_t len) {
+    if (len && len == sealed.len) memcpy(out, sealed.at, len);
+    sealed.len = 0;
+}
+
+// Adds close_notify to what is to be sent.
+void akhal_tls_goodbye(uint64_t s) {
+    SSL *ssl = (SSL *)(uintptr_t)s;
+    if (SSL_is_init_finished(ssl)) SSL_shutdown(ssl);
+    ERR_clear_error();
 }
 
 static int64_t tls_result(SSL *ssl, int r) {

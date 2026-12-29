@@ -41,7 +41,7 @@ You need Linux, [Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v
 some headers:
 
 ```sh
-apt install libssl-dev liburing-dev libbrotli-dev zlib1g-dev
+apt install libssl-dev liburing-dev libdeflate-dev
 ```
 
 Add Akhal to your `package.blood`, with the full hash of a commit as `rev`, and run
@@ -105,8 +105,7 @@ Akhal writes `Date`, `Content-Length`, `Content-Type` and `Connection` itself.
 worker serves others meanwhile. Code after `c.next()` in middleware runs before the wait. Timers
 are the only thing to wait for so far: a call that blocks, blocks its whole worker.
 
-**Compression.** `app.wrap(akhal.compress)` sends text and JSON as brotli or gzip to clients that
-accept them.
+**Compression.** `app.wrap(akhal.compress)` sends text and JSON as gzip to clients that accept it.
 
 **HTTPS.** Set `tls_port`, `cert` and `key` in `akhal.Options`. OpenSSL does the TLS.
 
@@ -123,13 +122,13 @@ requests share belongs in a database.
 
 - Every worker has its own listener (`SO_REUSEPORT`) and event loop, and is pinned to its CPU when
   there is one worker for each.
-- Plain connections run on io_uring on Linux 6.1 or newer, and on epoll where the kernel lacks it
-  or forbids it, as Docker does by default. HTTPS connections are always on epoll.
+- Connections, HTTPS included, run on io_uring on Linux 6.1 or newer, and on epoll where the kernel
+  lacks it or forbids it, as Docker does by default.
 - A handler that traps ends its worker and drops that worker's connections. The supervisor starts
   another.
 
 Missing: HTTP/2 and HTTP/3, WebSocket, streaming, static files, database drivers that do not
-block, and platforms other than Linux.
+block, and platforms other than Linux. The [roadmap](docs/ROADMAP.md) says what comes next.
 
 ## Develop
 
@@ -160,8 +159,14 @@ Rounds differ by 10% and sometimes 30% on this machine, so small differences mea
 the second row a tie. With a new connection for every request io_uring is no faster than epoll.
 The numbers do not compare with those of HttpArena, which uses 64 cores.
 
-Other work on one CPU, one run each: 21,651 compressed 40-item JSON responses per second, 60,558
-of them over TLS without compression, and 55,657 echoes of 10 KB over TLS.
+Server CPU time per request for other work, median of 5 rounds of 1 second, on io_uring:
+
+| | µs |
+|---|---:|
+| JSON, 40 items, gzip | 25.8 |
+| JSON, 40 items, over TLS | 16.1 |
+| Echo of 10 KB over TLS | 15.9 |
+| 11.5 KB JSON document of any shape, parsed, reordered and written | 73.4 |
 
 Everything Akhal does in user space for a small `GET` takes about 105 ns, with 1 route or 500 and
 with 0 middleware or 10 (`bench/layers`). A request over a socket takes about 6,000 ns, nearly

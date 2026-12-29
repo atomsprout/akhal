@@ -216,6 +216,29 @@ class Tls(Plain):
         self.addCleanup(s.close)
         return s
 
+    def test_clients_that_do_not_speak_tls(self):
+        before = worker()
+        for junk in (b"GET / HTTP/1.1\r\nHost: a\r\n\r\n", os.urandom(3000), b"\x16\x03\x01\x40\x00" + bytes(200)):
+            with socket.create_connection(("127.0.0.1", TLS_PORT), 5) as s:
+                s.sendall(junk)
+                s.shutdown(socket.SHUT_WR)
+                try:
+                    while s.recv(4096): pass
+                except ConnectionResetError:
+                    pass
+        self.assertEqual(worker(), before)
+
+    def test_closed_connections_leave_no_descriptor(self):
+        fds = lambda: len(os.listdir(f"/proc/{worker()}/fd"))
+        self.connect().close()
+        time.sleep(0.3)
+        before = fds()
+        for _ in range(100):
+            with self.connect() as s:
+                talk(s, post(b"x" * 20_000), 1)
+        time.sleep(0.5)
+        self.assertLessEqual(fds(), before + 2)
+
 
 class Scarce(unittest.TestCase):
     def test_service_returns_after_running_out_of_descriptors(self):

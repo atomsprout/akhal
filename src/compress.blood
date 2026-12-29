@@ -4,33 +4,27 @@ namespace akhal
 /// Bodies shorter than this gain nothing worth the work.
 priv const COMPRESS_FROM: u64 = 256
 
-@derive(Copy, Eq, Show)
-priv enum Coding { None, Gzip, Brotli }
-
-/// Middleware that compresses text and JSON responses for clients that accept brotli or gzip.
+/// Middleware that compresses text and JSON responses for clients that accept gzip.
 pub fn compress<S>(mut c: Ctx<S>) {
     c.squeeze = true
     c.next()
 }
 
-priv fn is_word(b: [u8], word: str) -> bool { std.bytes.eq_ignore_ascii_case(b, 0, b.len, word) }
-
-/// The best coding `accept` allows: the highest `q`, and brotli over gzip when they are equal.
-priv fn choose_coding(accept: [u8]) -> Coding {
-    let best: Coding = .None
-    let weight: u64 = 0
+/// Whether `accept`, the value of `Accept-Encoding`, allows gzip.
+priv fn takes_gzip(accept: [u8]) -> bool {
+    let any: bool = false
     let at: u64 = 0
     while at < accept.len {
         let end: u64 = std.bytes.find_byte(accept, at, accept.len, ',')
         let semi: u64 = std.bytes.find_byte(accept, at, end, ';')
         let name: [u8] = std.bytes.trim_ascii(accept[at..semi])
-        let coding: Coding = if is_word(name, "br") { .Brotli }
-            else if is_word(name, "gzip") || is_word(name, "x-gzip") { .Gzip } else { .None }
-        let q: u64 = if semi < end { quality(accept[semi + 1..end]) } else { 1000 }
-        if !(coding is .None) && (q > weight || (q == weight && q > 0 && coding is .Brotli)) { best = coding; weight = q }
+        let ok: bool = semi == end || quality(accept[semi + 1..end]) > 0
+        // What names gzip decides, wherever `*` stands.
+        if std.bytes.eq_ignore_ascii_case(name, 0, name.len, "gzip") { return ok }
+        if name.len == 1 && name[0] == '*' { any = ok }
         at = end + 1
     }
-    best
+    any
 }
 
 /// `q=0.5` as thousandths; 0 for anything malformed.
@@ -54,18 +48,18 @@ priv fn compressible(kind: str) -> bool {
         || kind.starts_with("application/xml") || kind.starts_with("image/svg+xml") || kind.contains("+json")
 }
 
-/// Replaces the body in `c.out_body` when the client takes a coding that makes it smaller.
+/// Replaces the body in `c.out_body` when the client takes gzip and that makes it smaller.
 priv fn squeeze_body<S>(mut c: Ctx<S>) needs { Native } {
     let len: u64 = c.out_body.len()
     if c.encoded || !compressible(c.kind) { return }
     c.fields.push_str("Vary: Accept-Encoding\r\n")
     if len < COMPRESS_FROM { return }
-    let coding: Coding = match c.header("accept-encoding") { .Some(v) => choose_coding(v), .None => .None }
-    if coding is .None { return }
+    let ok: bool = match c.header("accept-encoding") { .Some(v) => takes_gzip(v), .None => false }
+    if !ok { return }
     if c.packed.len() < len { c.packed.resize(std.num.max(len, 16_384), 0) }
-    let n: i64 = Native.compress(if coding is .Brotli { 1 } else { 0 }, c.out_body, mut c.packed.slice_mut(0, len - 1))
+    let n: i64 = Native.gzip(c.out_body, mut c.packed.slice_mut(0, len - 1))
     if n <= 0 { return }
     c.out_body.clear()
     c.out_body.push_bytes(c.packed.view_range(0, n.to_u64()))
-    c.fields.push_str(if coding is .Brotli { "Content-Encoding: br\r\n" } else { "Content-Encoding: gzip\r\n" })
+    c.fields.push_str("Content-Encoding: gzip\r\n")
 }

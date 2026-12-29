@@ -10,7 +10,6 @@
 // whose only use of it is a faster byte swap; without it <linux/swab.h> has the same in C.
 #define _ASM_X86_SWAB_H
 #include <liburing.h>
-#include <poll.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -18,12 +17,12 @@
 #include <sys/mman.h>
 
 #define ENTRIES 4096u
-#define BUFFERS 4096u  // a power of two
-#define BUFFER_BYTES 4096u
+#define BUFFERS 2048u  // a power of two
+#define BUFFER_BYTES 16384u
 #define BATCH 512u
 
 // `user_data` is the kind above bit 32 and the connection below it. src/ring.blood has the same list.
-enum { IGNORE, ACCEPT, POLL, RECV, SEND };
+enum { IGNORE, ACCEPT, RECV, SEND };
 
 struct ring {
     struct io_uring io;
@@ -71,16 +70,10 @@ void akhal_set_nonblocking(int32_t fd, bool on) {
     fcntl(fd, F_SETFL, on ? f | O_NONBLOCK : f & ~O_NONBLOCK);
 }
 
-void akhal_ring_accept(uint64_t ring, int32_t listener) {
+void akhal_ring_accept(uint64_t ring, int32_t listener, uint32_t id) {
     struct io_uring_sqe *sqe = next_sqe((struct ring *)(uintptr_t)ring);
     io_uring_prep_multishot_accept(sqe, listener, NULL, NULL, SOCK_CLOEXEC);
-    io_uring_sqe_set_data64(sqe, tag(ACCEPT, 0));
-}
-
-void akhal_ring_poll(uint64_t ring, int32_t fd) {
-    struct io_uring_sqe *sqe = next_sqe((struct ring *)(uintptr_t)ring);
-    io_uring_prep_poll_multishot(sqe, fd, POLLIN);
-    io_uring_sqe_set_data64(sqe, tag(POLL, 0));
+    io_uring_sqe_set_data64(sqe, tag(ACCEPT, id));
 }
 
 void akhal_ring_recv(uint64_t ring, int32_t fd, uint32_t id) {
@@ -132,6 +125,11 @@ int32_t akhal_ring_wait(uint64_t ring, uint64_t *out, size_t cap, int64_t timeou
     }
     io_uring_cq_advance(&r->io, n);
     return (int32_t)n;
+}
+
+// What buffer `id` received, until it is given back.
+const uint8_t *akhal_ring_bytes(uint64_t ring, uint32_t id) {
+    return ((struct ring *)(uintptr_t)ring)->data + (size_t)(id % BUFFERS) * BUFFER_BYTES;
 }
 
 // Copies what buffer `id` received to `out` and gives the buffer back to the kernel.

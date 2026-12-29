@@ -81,10 +81,12 @@ priv struct Conn {
     sending: bool = false,
     /// `held` got more bytes during a send.
     fresh: bool = false,
+    /// Bytes from OpenSSL to send after `tx`.
+    later: std.bytes.Bytes,
 }
 
 priv fn new_conn(fd: i32, ssl: u64, now: i64) -> Conn {
-    Conn { fd, ssl, since: now, held: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new() }
+    Conn { fd, ssl, since: now, held: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(), later: std.bytes.Bytes.new() }
 }
 
 @derive(Copy)
@@ -270,8 +272,8 @@ priv fn Worker.sweep<S>(mut w: Worker<S>, idle_ms: i64, request_ms: i64) needs {
 
 /// Keeps the clock, and once a second the `Date` line and the timeouts.
 priv fn tick<S>(mut w: Worker<S>, o: Options) needs { Native } {
-    w.now = Native.now_ms()
     w.us = Native.now_us()
+    w.now = w.us / 1000
     let wall: i64 = Native.unix_seconds()
     if wall == w.second { return }
     w.second = wall
@@ -283,16 +285,17 @@ priv fn tick<S>(mut w: Worker<S>, o: Options) needs { Native } {
     }
 }
 
-/// Watches the listeners that epoll serves.
+/// Starts taking connections.
 priv fn Worker.epoll_listen<S>(mut w: Worker<S>) needs { Native } {
-    if w.ring == 0 { let _ = Native.epoll_add(w.ep, w.on.clear, CLEAR, false) }
+    let _ = Native.epoll_add(w.ep, w.on.clear, CLEAR, false)
     if w.on.tls != 0 { let _ = Native.epoll_add(w.ep, w.on.sealed, SEALED, false) }
 }
 
 /// Waits for epoll and handles what it reports. The number of events, negative when epoll fails.
 priv fn poll_epoll<S>(mut w: Worker<S>, timeout_us: i64, o: Options, mut events: Vec<u32>) -> i32 needs { Native } {
     let n: i32 = Native.epoll_wait(w.ep, mut events, timeout_us)
-    if w.ring == 0 { tick(mut w, o); run_timers(mut w) }
+    tick(mut w, o)
+    run_timers(mut w)
     for i in 0..std.num.max(n, 0).to_u64() {
         let token: u32 = events[i] & 0x7fff_ffff
         if token >= FIRST_CONN {
@@ -306,7 +309,7 @@ priv fn poll_epoll<S>(mut w: Worker<S>, timeout_us: i64, o: Options, mut events:
             if !ok && w.accepting {
                 // Out of descriptors: leave the queue alone until the next second.
                 w.accepting = false
-                if w.ring == 0 { Native.epoll_del(w.ep, w.on.clear) }
+                Native.epoll_del(w.ep, w.on.clear)
                 if w.on.tls != 0 { Native.epoll_del(w.ep, w.on.sealed) }
             }
         }
@@ -324,24 +327,21 @@ priv fn poll_epoll<S>(mut w: Worker<S>, timeout_us: i64, o: Options, mut events:
 
 /// One worker, until its process is told to stop.
 priv fn work<S>(move c: Ctx<S>, on: Listeners, o: Options) needs { Native } {
-    let ep: i32 = Native.epoll_new()
-    if ep < 0 { return }
     let ring: u64 = if o.engine == .Auto { Native.ring_new() } else { 0 }
+    let ep: i32 = if ring == 0 { Native.epoll_new() } else { -1 }
+    if ring == 0 && ep < 0 { return }
     let w: Worker<S> = Worker {
         c, ep, on, conns: [], free: [], again: [],
-        parked: [], parked_free: [], timers: [], us: Native.now_us(), now: Native.now_ms(), second: 0, max_body: o.max_body,
+        parked: [], parked_free: [], timers: [], us: Native.now_us(), now: Native.now_us() / 1000, second: 0, max_body: o.max_body,
         accepting: true, ring, spare: [],
     }
     w.c.rx = std.bytes.Bytes.zeroed(RECV_BYTES)
-    // io_uring wants a blocking listener, and a respawned worker may differ from the last one.
+    // io_uring wants blocking listeners, and a respawned worker may differ from the last one.
     Native.set_nonblocking(on.clear, ring == 0)
+    if on.tls != 0 { Native.set_nonblocking(on.sealed, ring == 0) }
+    if ring != 0 { ring_loop(mut w, o); return }
     w.epoll_listen()
     let events: Vec<u32> = Vec.filled(EPOLL_BATCH, 0)
-    if ring != 0 {
-        Native.ring_accept(ring, on.clear)
-        ring_loop(mut w, o, mut events)
-        return
-    }
     while !Native.stopping() {
         if poll_epoll(mut w, nap(w), o, mut events) < 0 { return }
     }
