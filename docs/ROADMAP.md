@@ -12,17 +12,17 @@ differ by 10% and more, and the leaderboard's 64-core machine may order them dif
 
 Much of the spread is the VM: the same arithmetic on one CPU is about 1.5 times slower for seconds
 at a time while another CPU is busy, most likely because the host's cores are shared. It slows every
-entry, so compare many short, interleaved runs. json-tls is measured that way: the lower quartile of
-12 runs each.
+entry, so compare many short, interleaved runs. The three JSON tests are measured that way: the
+lower quartile of 12 runs each.
 
 | | Akhal | zix | cinatra | blood-http-tuned | ntex |
 |---|---:|---:|---:|---:|---:|
 | baseline | 6.0 | 4.7 | 7.8 | 5.9 | 7.0 |
 | limited-conn | 6.9 | 7.0 | 10.6 | 8.2 | 8.9 |
 | async | 10.3 | – | 16.6 | 11.2 | 13.7 |
-| json | 73.1 | – | 91.9 | 68.4 | 173 |
-| json-comp | 32.2 | 43.1 | 37.3 | – | 34.4 |
-| json-tls | 17.4 | 17.4 | 13.7 | 14.0 | 19.3 |
+| json | 73.8 | – | 94.0 | 69.2 | 163.7 |
+| json-comp | 31.9 | 42.2 | 35.1 | – | 32.8 |
+| json-tls | 13.2 | 16.8 | 12.3 | 11.7 | 16.1 |
 | 8gbit | 49.5 | – | 56.2 | 58.6 | 64.1 |
 | latency-10k | 15.4 | 14.8 | 14.9 | 14.1 | 21.9 |
 
@@ -48,14 +48,16 @@ entry, so compare many short, interleaved runs. json-tls is measured that way: t
 5. **JSON of any shape.** `akhal.Document` keeps a document in flat buffers that are used again:
    124 µs before, 73 µs after on HttpArena's documents. What is left is mostly mispredicted branches,
    which depend on the documents; fewer calls, fewer branches and PGO gained nothing measurable.
+6. **JSON encoded once.** The room for a response followed the size of the last one, so a larger
+   value after a smaller one was encoded twice, as were 86% of those in the order json-tls asks for
+   them. The room now shrinks slowly: json-tls went from 15.1 µs to 12.7 µs.
 
 ## Next
 
 1. **Optimise further.** Candidates:
    - fewer copies between the ring, OpenSSL and the send buffer for large TLS bodies;
-   - writing JSON of a known type, which json-tls and json-comp measure: of 15.9 µs per json-tls
-     request, 7.0 are spent in the handler and the framework, mostly on JSON, 6.1 in the kernel and
-     2.1 in OpenSSL;
+   - json-tls, about 1.5 µs behind the first: the handler's copies of the products take about 0.7 µs,
+     and the kernel and OpenSSL about 8 µs together;
    - short connections, where io_uring is no faster than epoll today.
 2. **Submit to HttpArena**, on hold for now, and read the result on its 64-core machine. A new
    framework enters as `experimental`, which the leaderboard hides by default, and Blood being a
