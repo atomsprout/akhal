@@ -151,12 +151,11 @@ Median of 3 rounds of 2 seconds, one CPU for the server, three for wrk, 256 conn
 
 | requests/s | Akhal, io_uring | Akhal, epoll | ntex 4.13 | Gin 1.13 |
 |---|---:|---:|---:|---:|
-| `GET`, router and one middleware | 170,335 | 159,541 | 110,788 | 49,146 |
-| `GET`, `POST` and chunked `POST` | 151,598 | 142,878 | 144,842 | 43,272 |
-| JSON, 20 items | 148,376 | 121,230 | 85,858 | 22,116 |
+| `GET`, router and one middleware | 159,760 | 146,944 | 135,690 | 45,448 |
+| `GET`, `POST` and chunked `POST` | 150,778 | 148,963 | 132,781 | 41,696 |
+| JSON, 20 items | 123,086 | 97,623 | 97,467 | 25,397 |
 
-Rounds differ by 10% and sometimes 30% on this machine, so small differences mean nothing: call
-the second row a tie. With a new connection for every request io_uring is no faster than epoll.
+Rounds differ by 10% and sometimes 30% on this machine, so small differences mean nothing. With a new connection for every request io_uring is no faster than epoll.
 The numbers do not compare with those of HttpArena, which uses 64 cores.
 
 Server CPU time per request for other work, median of 5 rounds of 1 second, on io_uring:

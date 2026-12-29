@@ -28,13 +28,13 @@ test among engines, or with cinatra, which leads the HTTP/1.1 composite among fr
 
 ## Next
 
-1. **Submit to HttpArena** and read the result on its 64-core machine. A new framework enters as
-   `experimental`, which the leaderboard hides by default, and Blood being a pre-release makes the
-   entry `tuned`. Its validation has not been run on Akhal yet.
-2. **Optimise what that result shows to be behind.** Candidates:
+1. **Optimise further.** Candidates:
    - fewer copies between the ring, OpenSSL and the send buffer for large TLS bodies;
    - parsing JSON of any shape with fewer allocations;
    - short connections, where io_uring is no faster than epoll today.
+2. **Submit to HttpArena**, on hold for now, and read the result on its 64-core machine. A new
+   framework enters as `experimental`, which the leaderboard hides by default, and Blood being a
+   pre-release makes the entry `tuned`. Its validation has not been run on Akhal yet.
 
 ## Later
 
