@@ -1,6 +1,6 @@
 # akhal
 
-[Akhal](https://github.com/atomsprout/vein) is an Express-style framework for Blood. This entry has
+[Akhal](https://github.com/atomsprout/akhal) is an Express-style framework for Blood. This entry has
 **not been submitted** to HttpArena, and its validation has not been run on it.
 
 | Profile | Route | What answers |

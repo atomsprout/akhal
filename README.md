@@ -53,7 +53,7 @@ Package {
     toolchain: "0.0.26"
     deps: [Dep {
         name: "akhal"
-        source: .Git { url: "https://github.com/atomsprout/vein.git", rev: "FULL_COMMIT_HASH" }
+        source: .Git { url: "https://github.com/atomsprout/akhal.git", rev: "FULL_COMMIT_HASH" }
         allow_ffi: true
         caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
     }]

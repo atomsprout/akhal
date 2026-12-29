@@ -2,7 +2,7 @@ Lock {
   deps: [
     LockedDep {
       name: "akhal"
-      url: "https://github.com/atomsprout/vein.git"
+      url: "https://github.com/atomsprout/akhal.git"
       version: "0.2.0"
       commit: "d6016241eed6d7830f449ebe2eaa0f191980d1a3"
       hash: "blake3:b812b949ebd4526bbddbcef1c5145aa05359f0f4a709f65ded1b4bec5e878377"
