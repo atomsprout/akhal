@@ -1,0 +1,17 @@
+# The project's site, published to GitHub Pages by .github/workflows/pages.yml. Its pages are the
+# repository's own Markdown, linked in from site/src: build it with `mdbook build site`.
+[book]
+title = "Akhal"
+description = "An Express-style HTTP/1.1 framework for Blood, built for speed."
+authors = ["Akhal contributors"]
+language = "en"
+
+[build]
+build-dir = "out"
+create-missing = false
+
+[output.html]
+git-repository-url = "https://github.com/atomsprout/akhal"
+# Where the site is served from, for the links of the 404 page: "/" once it has a domain of its own.
+site-url = "/akhal/"
+no-section-label = true
