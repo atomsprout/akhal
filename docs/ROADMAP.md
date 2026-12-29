@@ -10,6 +10,16 @@ Against entries of HttpArena on a 4-CPU VM, one CPU for the server: server CPU t
 µs, median of 3 to 7 runs of 2 seconds (2026-12-29). A dash is a test the entry does not take. Runs
 differ by 10% and more, and the leaderboard's 64-core machine may order them differently.
 
+Of these, only cinatra and ntex are frameworks, the kind Akhal is ranked with: zix and blood-http are
+engines, ranked apart. On HttpArena's published results cinatra, in the top ten of most framework
+columns, is the closest reference. The leaders differ by test: httparena-io_uring and valk on
+baseline, viltrum on limited-conn and async, cinatra on json and latency-1m, corten on json-tls, ruvel
+on latency-10k.
+
+The VM also exaggerates some gaps. Against zix on baseline, nearly all of Akhal's extra 1.2 µs is
+the kernel waking the load generator after a response, which costs far more here than on the bench
+host: there zix leads blood-http-tuned, about Akhal's equal on this VM, by 3% where this VM shows 24%.
+
 Much of the spread is the VM: the same arithmetic on one CPU is about 1.5 times slower for seconds
 at a time while another CPU is busy, most likely because the host's cores are shared. It slows every
 entry, so compare many short, interleaved runs. The three JSON tests are measured that way: the
