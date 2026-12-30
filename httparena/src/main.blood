@@ -16,8 +16,8 @@ struct Priced {
 @derive(std.Json)
 struct Page { items: Vec<Priced>, count: u64 }
 
-/// One worker's copy of the dataset, with room for each item's total, and the items that a response
-/// leaves out, set aside while it is written.
+/// One worker's copy of the dataset, with room for each item's total: the first items, as many as
+/// the last response held, and the others in reverse order.
 struct State { items: Vec<Priced>, rest: Vec<Priced> }
 
 /// `GET` or `POST /baseline11?a=1&b=2`: a + b, plus the number in the body.
@@ -41,23 +41,24 @@ fn delay(mut c: akhal.Ctx<State>) {
 fn delayed(mut c: akhal.Ctx<State>) { c.number(200, c.param_i64("ms") ?? 0) }
 
 /// `GET /json/{count}?m=2`: the first `count` products with their totals. The items are lent to the
-/// page, which owns what it encodes, and taken back after: moved, not copied.
+/// page, which owns what it encodes, and taken back after: moved, not copied, and only as many as
+/// `count` differs by from the last.
 fn products(mut c: akhal.Ctx<State>) {
-    let count: u64 = std.num.min(std.num.max(c.param_i64("count") ?? 0, 0).to_u64(), c.state.items.len())
+    let all: u64 = c.state.items.len() + c.state.rest.len()
+    let count: u64 = std.num.min(std.num.max(c.param_i64("count") ?? 0, 0).to_u64(), all)
     let m: i64 = c.query_i64("m") ?? 1
+    try { fit(mut c.state.items, mut c.state.rest, count)? } catch { _ => {} }
     let page: Page = Page { items: std.mem.take(mut c.state.items), count }
-    try { move_tail(mut page.items, mut c.state.rest, count)? } catch { _ => {} }
     for i in 0..count { page.items[i].total = page.items[i].price * page.items[i].quantity * m }
     c.send(200, page)
     let Page { items, .. } = move page
     c.state.items = move items
-    try { move_tail(mut c.state.rest, mut c.state.items, 0)? } catch { _ => {} }
 }
 
-/// Moves the items of `from` past the first `keep` to the end of `to`, last first: done twice, it
-/// puts them back in their order.
-fn move_tail(mut from: Vec<Priced>, mut to: Vec<Priced>, keep: u64) fails { std.NotFound } {
-    while from.len() > keep { to.push(from.pop()?) }
+/// Moves items between the end of `items` and the end of `rest` until `items` holds `count`.
+fn fit(mut items: Vec<Priced>, mut rest: Vec<Priced>, count: u64) fails { std.NotFound } {
+    while items.len() > count { rest.push(items.pop()?) }
+    while items.len() < count { items.push(rest.pop()?) }
 }
 
 /// `POST /json?k=3`: the document with every array reversed, then rotated right by `k`.
