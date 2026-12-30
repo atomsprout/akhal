@@ -125,7 +125,8 @@ array. `Document.new()` and `doc.parse(bytes)?` build one outside a handler, `do
 `doc.write(mut out)` write it.
 
 It reads, replaces, swaps and reverses values, but does not add or remove them yet. Its memory
-serves the next request, so it takes about 40% less CPU per request than a `std.json.Value`.
+serves the next request, so reading, reordering and writing HttpArena's documents takes about 30% less
+CPU per request than with a `std.json.Value`.
 
 **Waiting.** `c.after(250, then)` runs the handler `then` on the same request 250 ms later, and the
 worker serves others meanwhile. Code after `c.next()` in middleware runs before the wait. Timers
