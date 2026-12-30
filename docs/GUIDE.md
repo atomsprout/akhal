@@ -349,14 +349,15 @@ and `main` turns it on:
 fn moved(mut c: akhal.Ctx<State>) { c.set("Alt-Svc", "h3=\":443\"; ma=86400"); c.next() }
 
 pub fn main() -> u8 {
-    let r: akhal.Routes<State> = app()
-    r.wrap(moved)
+    let app: akhal.Routes<State> = akhal.routes()
+    app.wrap(moved)    // before the routes it is for
+    app.get("/", home)
     provide { std.sys.Host, akhal.Native, akhal_h3.Native } {
         akhal_h3.enable()
         let o: akhal.Options = akhal.Options {
             port: 80, tls_port: 443, h3_port: 443, cert: "/etc/ssl/site.pem", key: "/etc/ssl/site.key",
         }
-        try { akhal.serve(State {}, r, o)?; 0 } catch { e => { std.sys.Stdio.eprintln("$e"); 1 } }
+        try { akhal.serve(State {}, app, o)?; 0 } catch { e => { std.sys.Stdio.eprintln("$e"); 1 } }
     }
 }
 ```
