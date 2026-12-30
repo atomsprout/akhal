@@ -15,6 +15,10 @@ The protocol suites, run locally through HttpArena's own `spec.sh`:
 | h2spec 2.6.0 | 144 of 145 |
 | autobahn-testsuite 25.10.1 | 244 of 244 |
 
+Its resilience suite, forty-three attacks in a four-gigabyte box: 33 of 37 counted, nothing killed
+for memory and nothing crashed. Eight are `degraded`, where the liveness request does not get in
+while twenty thousand connections are held; six need a route the entry does not have.
+
 The one h2spec check Akhal does not pass is an invalid HTTP/2 preface, which Akhal answers with an
 HTTP/1.1 status because the port it arrives on serves HTTP/1.1 as well.
 
