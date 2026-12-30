@@ -17,7 +17,10 @@
 #include <sys/mman.h>
 
 #define ENTRIES 4096u
-#define BUFFERS 2048u  // a power of two
+// Enough that a busy worker rarely runs out, and few enough that the pages they touch are not the
+// larger part of what a held connection costs: the kernel writes a small request into the front of
+// a buffer, so one page of each is resident whether they are 512 or 2048.
+#define BUFFERS 512u  // a power of two
 #define BUFFER_BYTES 16384u
 #define BATCH 512u
 
