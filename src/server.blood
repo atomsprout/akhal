@@ -51,6 +51,9 @@ priv const FIRST_CONN: u32 = 2
 /// Reads one connection gets before the others have their turn.
 priv const TURNS: u64 = 16
 priv const EPOLL_BATCH: u64 = 512
+/// How long a connection on the ring is idle before it rests: its receive, which holds kernel memory
+/// for as long as it waits, gives way to a watch in epoll, which holds less.
+priv const REST_MS: i64 = 1000
 
 priv struct Conn {
     fd: i32 = -1,
@@ -83,6 +86,10 @@ priv struct Conn {
     fresh: bool = false,
     /// Bytes from OpenSSL to send after `tx`.
     later: std.bytes.Bytes,
+    /// Idle, with its receive cancelled or given up for a watch in `Worker.rest`.
+    resting: bool = false,
+    /// Its descriptor is in `Worker.rest`.
+    watched: bool = false,
 }
 
 priv fn new_conn(fd: i32, ssl: u64, now: i64) -> Conn {
@@ -116,6 +123,8 @@ priv struct Worker<S> {
     ring: u64,
     /// Empty buffers for the next sends on the ring.
     spare: Vec<std.bytes.Bytes>,
+    /// The epoll instance that watches idle connections on the ring, or -1.
+    rest: i32,
 }
 
 priv fn Worker.drop_conn<S>(mut w: Worker<S>, id: u64, clean: bool) needs { Native } {
@@ -267,6 +276,7 @@ priv fn Worker.sweep<S>(mut w: Worker<S>, idle_ms: i64, request_ms: i64) needs {
         if w.conns[id].fd < 0 || w.conns[id].parked != 0 { continue }
         let limit: i64 = if w.conns[id].have > 0 || !w.conns[id].tx.is_empty() { request_ms } else { idle_ms }
         if w.now - w.conns[id].since > limit { w.drop_conn(id, false) }
+        else if w.now - w.conns[id].since > REST_MS { ring_rest(mut w, id) }
     }
 }
 
@@ -333,8 +343,9 @@ priv fn work<S>(move c: Ctx<S>, on: Listeners, o: Options) needs { Native } {
     let w: Worker<S> = Worker {
         c, ep, on, conns: [], free: [], again: [],
         parked: [], parked_free: [], timers: [], us: Native.now_us(), now: Native.now_us() / 1000, second: 0, max_body: o.max_body,
-        accepting: true, ring, spare: [],
+        accepting: true, ring, spare: [], rest: if ring != 0 { Native.epoll_new() } else { -1 },
     }
+    if w.rest >= 0 { Native.ring_watch(ring, w.rest) }
     w.c.rx = std.bytes.Bytes.zeroed(RECV_BYTES)
     // io_uring wants blocking listeners, and a respawned worker may differ from the last one.
     Native.set_nonblocking(on.clear, ring == 0)

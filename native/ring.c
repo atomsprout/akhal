@@ -14,6 +14,8 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <poll.h>
+#include <sys/epoll.h>
 #include <sys/mman.h>
 
 #define ENTRIES 4096u
@@ -22,7 +24,7 @@
 #define BATCH 512u
 
 // `user_data` is the kind above bit 32 and the connection below it. src/ring.blood has the same list.
-enum { IGNORE, ACCEPT, RECV, SEND };
+enum { IGNORE, ACCEPT, RECV, SEND, REST };
 
 struct ring {
     struct io_uring io;
@@ -84,6 +86,14 @@ void akhal_ring_recv(uint64_t ring, int32_t fd, uint32_t id) {
     io_uring_sqe_set_data64(sqe, tag(RECV, id));
 }
 
+// Reports, as a REST event, each time the epoll instance `ep` has connections ready, for as long as
+// the event carries IORING_CQE_F_MORE.
+void akhal_ring_watch(uint64_t ring, int32_t ep) {
+    struct io_uring_sqe *sqe = next_sqe((struct ring *)(uintptr_t)ring);
+    io_uring_prep_poll_multishot(sqe, ep, POLLIN);
+    io_uring_sqe_set_data64(sqe, tag(REST, 0));
+}
+
 // `buf` must stay where it is until the SEND event for `id`.
 void akhal_ring_send(uint64_t ring, int32_t fd, uint32_t id, const uint8_t *buf, size_t len) {
     struct io_uring_sqe *sqe = next_sqe((struct ring *)(uintptr_t)ring);
@@ -139,4 +149,11 @@ void akhal_ring_take(uint64_t ring, uint32_t id, uint8_t *out, size_t len) {
     if (len) memcpy(out, from, len < BUFFER_BYTES ? len : BUFFER_BYTES);
     io_uring_buf_ring_add(r->free_list, from, BUFFER_BYTES, (unsigned short)(id % BUFFERS), io_uring_buf_ring_mask(BUFFERS), 0);
     io_uring_buf_ring_advance(r->free_list, 1);
+}
+
+// Has `ep` report `fd` once, as `token`, when it next has input or its peer hangs up: added the first
+// time, rearmed after.
+int32_t akhal_epoll_rest(int32_t ep, int32_t fd, uint32_t token, bool again) {
+    struct epoll_event ev = {.events = EPOLLIN | EPOLLRDHUP | EPOLLONESHOT, .data.u32 = token};
+    return epoll_ctl(ep, again ? EPOLL_CTL_MOD : EPOLL_CTL_ADD, fd, &ev);
 }

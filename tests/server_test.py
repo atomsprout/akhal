@@ -116,6 +116,30 @@ class Plain(unittest.TestCase):
         want = [os.urandom(i * 37 % 5000) for i in range(300)]
         self.assertTrue(talk(self.connect(), b"".join(map(post, want)), 300) == [(200, b) for b in want])
 
+    def test_idle_connections_rest_and_wake(self):
+        # Idle for more than a second, a connection on io_uring waits in epoll; idle_ms is 4 s.
+        s = self.connect()
+        f = s.makefile("rb")
+        for body in (b"first", b"after a rest", b"right after"):
+            s.sendall(post(body))
+            self.assertEqual(read_reply(f), (200, body))
+            if body == b"first":
+                time.sleep(2.5)
+
+    def test_a_resting_client_that_hangs_up(self):
+        s = self.connect()
+        s.sendall(post(b"bye"))
+        self.assertEqual(read_reply(s.makefile("rb")), (200, b"bye"))
+        descriptors = lambda: len(os.listdir(f"/proc/{worker()}/fd"))
+        before = descriptors()
+        time.sleep(2.5)
+        s.close()
+        for _ in range(50):
+            if descriptors() < before:
+                break
+            time.sleep(0.05)
+        self.assertLess(descriptors(), before)
+
     def test_slow_reader_gets_everything(self):
         s = self.connect()
         s.sendall(b"GET /big HTTP/1.1\r\nHost: a\r\n\r\n" * 200)
