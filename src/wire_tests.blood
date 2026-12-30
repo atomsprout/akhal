@@ -291,3 +291,11 @@ test "values of any size after any other are complete JSON" {
         }
     }
 }
+
+test "a request that names the whole URL asks for the path in it" {
+    assert same(origin_form("http://example.com/a/b?x=1"), "/a/b?x=1")
+    assert same(origin_form("https://example.com:8443/"), "/")
+    assert same(origin_form("http://example.com"), "/")
+    assert same(origin_form("/a/b?x=1"), "/a/b?x=1")
+    assert same(origin_form("*"), "*")
+}
