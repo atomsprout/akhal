@@ -1,7 +1,7 @@
 /// Routes, and the application they add up to.
 namespace akhal
 
-priv struct Entry<S> { method: http.Method, path: str, chain: Vec<fn(mut Ctx<S>)> }
+priv struct Entry<S> { method: http.Method, path: str, chain: Vec<fn(mut Ctx<S>)>, ws: bool = false }
 
 /// Routes and middleware that belong together. Mount them under a prefix with `Routes.mount`.
 pub struct Routes<S> {
@@ -34,7 +34,7 @@ pub fn Routes.mount<S>(mut r: Routes<S>, prefix: str, inner: Routes<S>) {
         let chain: Vec<fn(mut Ctx<S>)> = r.layers.clone()
         for f in e.chain { chain.push(f) }
         let path: str = if e.path == "/" { prefix.clone() } else { "$prefix${e.path}" }
-        r.entries.push(Entry { method: e.method, path, chain })
+        r.entries.push(Entry { method: e.method, path, chain, ws: e.ws })
     }
 }
 
@@ -46,6 +46,8 @@ priv struct Table<S> {
     chain: Vec<fn(mut Ctx<S>)>,
     starts: Vec<u64>,
     names: Vec<Vec<str>>,
+    /// Whether route `i` takes a WebSocket upgrade.
+    is_ws: Vec<bool>,
 }
 
 priv fn param_names(path: str) -> Vec<str> {
@@ -70,17 +72,20 @@ priv fn Table.build<S>(r: Routes<S>) -> Table<S> fails { http.RouteConflict } {
     let chain: Vec<fn(mut Ctx<S>)> = []
     let starts: Vec<u64> = [0]
     let names: Vec<Vec<str>> = []
+    let is_ws: Vec<bool> = []
     for i in 0..r.entries.len() {
         let e: view Entry<S> = r.entries[i]
         b.add(e.method, e.path, i.to_u32())?
         for f in e.chain { chain.push(f) }
         starts.push(chain.len())
         names.push(param_names(e.path))
+        is_ws.push(e.ws)
     }
     for f in r.layers { chain.push(f) }
     starts.push(chain.len())
     names.push([])
-    Table { router: b.compile()?, chain, starts, names }
+    is_ws.push(false)
+    Table { router: b.compile()?, chain, starts, names, is_ws }
 }
 
 /// An application ready to take requests: routes compiled, state in place.
@@ -111,6 +116,13 @@ pub fn build<S>(move state: S, r: Routes<S>) -> Ctx<S> fails { http.RouteConflic
         wait_ms: 0,
         out: std.bytes.Bytes.new(),
         date: http.date_header(std.time.Timestamp { ns: 0 }),
+        ws: false,
+        ws_route: 0,
+        msg: std.bytes.Bytes.new(),
+        msg_op: 0,
+        msg_from: 0,
+        msg_to: 0,
+        msg_joined: false,
     }
 }
 

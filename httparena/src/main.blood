@@ -83,6 +83,9 @@ fn reorder_document(mut c: akhal.Ctx<State>) {
     c.send_document(200, move doc)
 }
 
+/// `GET /ws`: every message back as it came.
+fn echo_ws(mut c: akhal.Ctx<State>) { c.echo_message() }
+
 /// `POST /echo`
 fn echo(mut c: akhal.Ctx<State>) {
     let body: Vec<u8> = c.body().to_vec()
@@ -101,6 +104,7 @@ pub fn main() -> u8 {
     r.get("/delay/{ms}", delay)
     r.post("/json", reorder_document)
     r.post("/echo", echo)
+    r.ws("/ws", echo_ws)
     r.wrap(akhal.compress)
     r.get("/json/{count}", products)
     provide { std.sys.Host, akhal.Native } {

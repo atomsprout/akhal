@@ -1,0 +1,249 @@
+/// WebSocket over the same connections and event loop as HTTP. A route registered with
+/// `Routes.ws` answers the upgrade itself, and its handler then runs once per message that
+/// arrives on that connection.
+namespace akhal
+
+/// RFC 6455's constant, appended to the client's key before hashing.
+priv const WS_GUID: str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+priv const OP_GOON: u8 = 0x0
+priv const OP_TEXT: u8 = 0x1
+priv const OP_BINARY: u8 = 0x2
+priv const OP_CLOSE: u8 = 0x8
+priv const OP_PING: u8 = 0x9
+priv const OP_PONG: u8 = 0xa
+
+/// The longest payload a control frame may carry, from RFC 6455.
+priv const CONTROL_BYTES: u64 = 125
+
+/// Close codes Akhal sends: a protocol error, a message too large, and a normal close.
+priv const CLOSE_PROTOCOL: u64 = 1002
+priv const CLOSE_TOO_BIG: u64 = 1009
+priv const CLOSE_NORMAL: u64 = 1000
+
+/// Registers `handler` for WebSocket messages on `path`. Akhal answers the upgrade itself, so the
+/// middleware around the route does not run; `handler` runs once for each message that arrives,
+/// and reads it with `Ctx.message`.
+pub fn Routes.ws<S>(mut r: Routes<S>, path: str, handler: fn(mut Ctx<S>)) {
+    let chain: Vec<fn(mut Ctx<S>)> = r.layers.clone()
+    chain.push(handler)
+    r.entries.push(Entry { method: .Get, path: path.clone(), chain, ws: true })
+}
+
+/// The message the handler was called for. Its bytes are the payload as it was sent, unmasked.
+pub fn Ctx.message<S>(c: Ctx<S>) -> [u8] from { c } {
+    if c.msg_joined { c.msg.view_range(0, c.msg_to) } else { c.rx.view_range(c.msg_from, c.msg_to) }
+}
+
+/// Whether the message is text (opcode 1) rather than binary (opcode 2).
+pub fn Ctx.message_is_text<S>(c: Ctx<S>) -> bool { c.msg_op == OP_TEXT }
+
+/// Sends one message on the connection the handler was called for.
+pub fn Ctx.send_message<S>(mut c: Ctx<S>, text: bool, payload: [u8]) {
+    push_frame(mut c.out, if text { OP_TEXT } else { OP_BINARY }, payload)
+}
+
+/// Sends the message back as it arrived, in one frame with its own opcode.
+pub fn Ctx.echo_message<S>(mut c: Ctx<S>) {
+    let op: u8 = c.msg_op
+    if c.msg_joined {
+        push_frame(mut c.out, op, c.msg.view_range(0, c.msg_to))
+    } else {
+        // `out` and `rx` are different buffers, so the payload is read while the frame is written.
+        push_frame(mut c.out, op, c.rx.view_range(c.msg_from, c.msg_to))
+    }
+}
+
+/// Answers the upgrade request on a `Routes.ws` route, or refuses it. The connection speaks
+/// WebSocket from the next byte on.
+priv fn upgrade<S>(mut c: Ctx<S>) needs { Native } {
+    let key: str = c.header("sec-websocket-key") ?? ""
+    let version: str = c.header("sec-websocket-version") ?? ""
+    let upgrade_to: str = c.header("upgrade") ?? ""
+    let connection: str = c.header("connection") ?? ""
+    if !eq_ignoring_case(upgrade_to, "websocket") || !has_token(connection, "upgrade") {
+        refuse_upgrade(mut c, 426, "this route takes a WebSocket upgrade")
+        return
+    }
+    if version != "13" || key.is_empty() {
+        refuse_upgrade(mut c, 400, "a WebSocket upgrade needs version 13 and a key")
+        return
+    }
+    let hash: [u8; 20] = std.crypto.sha1("$key$WS_GUID")
+    c.out.push_str("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ")
+    let accept: str = std.enc.base64_str(hash, .Standard)
+    c.out.push_str(accept)
+    c.out.push_str("\r\n\r\n")
+    c.ws = true
+    c.ws_route = c.route
+}
+
+priv fn refuse_upgrade<S>(mut c: Ctx<S>, status: u16, why: str) needs { Native } {
+    c.close = true
+    c.text(status, why)
+    write_response(mut c)
+}
+
+/// True when `text` is `want`, which is lowercase ASCII, whatever case `text` is in.
+priv fn eq_ignoring_case(text: str, want: str) -> bool {
+    if text.len() != want.len() { return false }
+    let a: [u8] = text
+    let b: [u8] = want
+    for i in 0..a.len {
+        if lower(a[i]) != b[i] { return false }
+    }
+    true
+}
+
+/// True when the comma-separated `list` holds `want`, which is lowercase ASCII.
+priv fn has_token(list: str, want: str) -> bool {
+    for part in list.split(",") {
+        if eq_ignoring_case(part.trim(), want) { return true }
+    }
+    false
+}
+
+priv fn lower(b: u8) -> u8 { if b >= 'A' && b <= 'Z' { b + 32 } else { b } }
+
+/// Writes one unmasked frame holding all of `payload`.
+priv fn push_frame(mut out: std.bytes.Bytes, op: u8, payload: [u8]) {
+    let n: u64 = payload.len
+    out.push_byte(0x80 | op)
+    if n < 126 {
+        out.push_byte(n.to_u8())
+    } else if n < 65_536 {
+        out.push_byte(126)
+        out.push_byte((n >> 8).to_u8())
+        out.push_byte(n.to_u8())
+    } else {
+        out.push_byte(127)
+        for i in 0..8u64 { out.push_byte((n >> (56 - 8 * i)).to_u8()) }
+    }
+    out.push_bytes(payload)
+}
+
+/// Writes a close frame carrying `code` and no reason.
+priv fn push_close(mut out: std.bytes.Bytes, code: u64) {
+    out.push_byte(0x80 | OP_CLOSE)
+    out.push_byte(2)
+    out.push_byte((code >> 8).to_u8())
+    out.push_byte(code.to_u8())
+}
+
+/// What one frame's header says, once all of it has arrived.
+@derive(Copy)
+priv struct Frame { op: u8, fin: bool, from: u64, to: u64, mask: u64 }
+
+/// Reads the frame starting at `at`. `.None` while the whole of it has not arrived.
+priv fn read_frame(bytes: [u8], at: u64, have: u64) -> Option<Frame> {
+    if have - at < 2 { return .None }
+    let first: u8 = bytes[at]
+    let second: u8 = bytes[at + 1]
+    let short: u64 = (second & 0x7f).to_u64()
+    let head: u64 = if short < 126 { 2 } else if short == 126 { 4 } else { 10 }
+    let masked: bool = second & 0x80 != 0
+    let keyed: u64 = if masked { 4 } else { 0 }
+    if have - at < head + keyed { return .None }
+    let n: u64 = if short < 126 {
+        short
+    } else if short == 126 {
+        (bytes[at + 2].to_u64() << 8) | bytes[at + 3].to_u64()
+    } else {
+        let wide: u64 = 0
+        for i in 0..8u64 { wide = (wide << 8) | bytes[at + 2 + i].to_u64() }
+        wide
+    }
+    if n > have - at - head - keyed { return .None }
+    let from: u64 = at + head + keyed
+    let mask: u64 = if masked {
+        let k: u64 = 0
+        for i in 0..4u64 { k = (k << 8) | bytes[from - 4 + i].to_u64() }
+        k
+    } else {
+        // Marked by the high bit, which a real key does not reach.
+        1 << 32
+    }
+    .Some(Frame { op: first & 0x0f, fin: first & 0x80 != 0, from, to: from + n, mask })
+}
+
+/// Unmasks all of `payload` in place with `mask`.
+priv fn unmask(mut payload: [u8], mask: u64) {
+    let key: [u8; 4] = [(mask >> 24).to_u8(), (mask >> 16).to_u8(), (mask >> 8).to_u8(), mask.to_u8()]
+    for i in 0..payload.len { payload[i] = payload[i] ^ key[i & 3] }
+}
+
+/// Answers the WebSocket frames in `c.rx[0..have]`, as `feed` does for requests.
+priv fn feed_ws<S>(mut c: Ctx<S>, have: u64, max_body: u64) -> Fed needs { Native } {
+    let at: u64 = 0
+    while at < have {
+        if c.out.len() >= MAX_QUEUED { return Fed { used: at, after: .Paused } }
+        let f: Frame = match read_frame(c.rx.view_range(0, have), at, have) {
+            .Some(frame) => frame,
+            .None => break,
+        }
+        if f.mask > 0xffff_ffff {
+            // Every frame from a client is masked.
+            push_close(mut c.out, CLOSE_PROTOCOL)
+            return Fed { used: have, after: .Close }
+        }
+        if f.op >= OP_CLOSE && (!f.fin || f.to - f.from > CONTROL_BYTES) {
+            push_close(mut c.out, CLOSE_PROTOCOL)
+            return Fed { used: have, after: .Close }
+        }
+        unmask(mut c.rx.slice_mut(f.from, f.to), f.mask)
+        if f.op == OP_CLOSE {
+            let code: u64 = if f.to - f.from >= 2 {
+                (c.rx.view_range(f.from, f.to)[0].to_u64() << 8) | c.rx.view_range(f.from, f.to)[1].to_u64()
+            } else {
+                CLOSE_NORMAL
+            }
+            push_close(mut c.out, code)
+            return Fed { used: have, after: .Close }
+        }
+        if f.op == OP_PING {
+            push_frame(mut c.out, OP_PONG, c.rx.view_range(f.from, f.to))
+            at = f.to
+            continue
+        }
+        if f.op == OP_PONG { at = f.to; continue }
+        if f.op != OP_GOON && f.op != OP_TEXT && f.op != OP_BINARY {
+            push_close(mut c.out, CLOSE_PROTOCOL)
+            return Fed { used: have, after: .Close }
+        }
+        // A message of one frame is read where it lies; a fragmented one is joined in `msg`.
+        if f.op != OP_GOON && f.fin && !c.msg_joined {
+            c.msg_op = f.op
+            c.msg_from = f.from
+            c.msg_to = f.to
+            call_ws(mut c)
+        } else {
+            if f.op != OP_GOON { c.msg_op = f.op; c.msg.clear(); c.msg_joined = true }
+            if !c.msg_joined {
+                push_close(mut c.out, CLOSE_PROTOCOL)
+                return Fed { used: have, after: .Close }
+            }
+            if c.msg.len() + (f.to - f.from) > max_body {
+                push_close(mut c.out, CLOSE_TOO_BIG)
+                return Fed { used: have, after: .Close }
+            }
+            c.msg.push_bytes(c.rx.view_range(f.from, f.to))
+            if f.fin {
+                c.msg_to = c.msg.len()
+                call_ws(mut c)
+                c.msg_joined = false
+                c.msg.clear()
+            }
+        }
+        at = f.to
+        if c.close { return Fed { used: have, after: .Close } }
+    }
+    Fed { used: at, after: .More }
+}
+
+/// Runs the route's own handler, without the middleware around it.
+priv fn call_ws<S>(mut c: Ctx<S>) {
+    c.route = c.ws_route
+    c.step = c.table.starts[c.route + 1] - 1
+    c.stop = c.table.starts[c.route + 1]
+    c.next()
+}

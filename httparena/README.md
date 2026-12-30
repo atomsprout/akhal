@@ -10,6 +10,7 @@
 | json | `POST /json?k=` | `c.document`, an `akhal.Document`, reordered in place |
 | json-comp, json-tls | `/json/{count}?m=` | typed values through `c.send`, with the `akhal.compress` middleware |
 | 8gbit | `POST /echo` | `c.body`, `c.bytes` |
+| echo-ws, echo-ws-pipeline, echo-ws-limited | `/ws` | `c.echo_message`, behind `Routes.ws` |
 
 ## Declarations
 

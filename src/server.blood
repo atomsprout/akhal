@@ -83,6 +83,9 @@ priv struct Conn {
     fresh: bool = false,
     /// Bytes from OpenSSL to send after `tx`.
     later: std.bytes.Bytes,
+    /// It upgraded to WebSocket, and its messages go to route `ws_route`.
+    ws: bool = false,
+    ws_route: u64 = 0,
 }
 
 priv fn new_conn(fd: i32, ssl: u64, now: i64) -> Conn {
@@ -196,7 +199,11 @@ priv fn Worker.flush<S>(mut w: Worker<S>, id: u64) -> bool needs { Native } {
 /// Answers the requests in `c.rx[0..have]` and keeps what is left of them. `own` says that `c.rx`
 /// is the connection's buffer, swapped in; it is swapped back here.
 priv fn digest<S>(mut w: Worker<S>, id: u64, have: u64, own: bool) needs { Native } {
+    w.c.ws = w.conns[id].ws
+    w.c.ws_route = w.conns[id].ws_route
     let fed: Fed = feed(mut w.c, have, w.max_body)
+    w.conns[id].ws = w.c.ws
+    w.conns[id].ws_route = w.c.ws_route
     w.conns[id].paused = fed.after is .Paused
     if fed.after is .Close { w.conns[id].closing = true }
     let left: u64 = have - fed.used

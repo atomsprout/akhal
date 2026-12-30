@@ -1,0 +1,144 @@
+namespace akhal
+
+priv fn echo_ws(mut c: Ctx<u64>) { c.echo_message() }
+
+/// A client frame: masked, as every frame from a client is.
+priv fn client_frame(op: u8, fin: bool, payload: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push((if fin { 0x80u8 } else { 0u8 }) | op)
+    let n: u64 = payload.len
+    if n < 126 {
+        out.push(0x80u8 | n.to_u8())
+    } else {
+        out.push(0x80u8 | 126u8)
+        out.push((n >> 8).to_u8())
+        out.push(n.to_u8())
+    }
+    let key: [u8; 4] = [0x11, 0x22, 0x33, 0x44]
+    for b in key { out.push(b) }
+    for i in 0..n { out.push(payload[i] ^ key[i & 3]) }
+    out
+}
+
+priv fn ws_app() -> Ctx<u64> fails { http.RouteConflict } {
+    let r: Routes<u64> = routes()
+    r.ws("/ws", echo_ws)
+    build(0u64, r)?
+}
+
+priv const UPGRADE: str = "GET /ws HTTP/1.1\r\nHost: a\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+
+/// Feeds `bytes` as if they arrived on the connection, and returns what would be sent back.
+priv fn on_wire(mut c: Ctx<u64>, bytes: [u8]) -> Vec<u8> needs { Native } {
+    c.rx.clear()
+    c.rx.push_bytes(bytes)
+    c.out.clear()
+    let _fed: Fed = feed(mut c, c.rx.len(), MAX_BODY)
+    let out: Vec<u8> = []
+    for b in c.out.view_range(0, c.out.len()) { out.push(b) }
+    out
+}
+
+test "the upgrade is answered with the key's accept value" {
+    provide { Native } {
+        let c: Ctx<u64> = ws_app()?
+        let reply: str = c.exchange(UPGRADE)
+        assert reply.starts_with("HTTP/1.1 101 Switching Protocols\r\n")
+        // The example of RFC 6455 section 1.3.
+        assert reply.contains("Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n")
+        assert reply.contains("Upgrade: websocket\r\n")
+        assert reply.ends_with("\r\n\r\n")
+        assert c.ws
+    }
+}
+
+test "a request to a WebSocket route that is no upgrade is refused" {
+    provide { Native } {
+        let c: Ctx<u64> = ws_app()?
+        assert c.exchange("GET /ws HTTP/1.1\r\nHost: a\r\n\r\n").starts_with("HTTP/1.1 426 ")
+        let d: Ctx<u64> = ws_app()?
+        let old: str = "GET /ws HTTP/1.1\r\nHost: a\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: k\r\nSec-WebSocket-Version: 8\r\n\r\n"
+        assert d.exchange(old).starts_with("HTTP/1.1 400 ")
+    }
+}
+
+test "a text message comes back as it was sent" {
+    provide { Native } {
+        let c: Ctx<u64> = ws_app()?
+        let _ = c.exchange(UPGRADE)
+        let out: Vec<u8> = on_wire(mut c, client_frame(0x1, true, "hello"))
+        assert out == [0x81u8, 5, 'h', 'e', 'l', 'l', 'o']
+    }
+}
+
+test "a binary message keeps its opcode, and a long one its length" {
+    provide { Native } {
+        let c: Ctx<u64> = ws_app()?
+        let _ = c.exchange(UPGRADE)
+        let body: Vec<u8> = Vec.filled(300, 7u8)
+        let out: Vec<u8> = on_wire(mut c, client_frame(0x2, true, body))
+        assert out.len() == 304
+        assert out[0] == 0x82
+        assert out[1] == 126
+        assert out[2] == 1 && out[3] == 44
+        for i in 0..300u64 { assert out[4 + i] == 7 }
+    }
+}
+
+test "messages that arrive together are answered in order" {
+    provide { Native } {
+        let c: Ctx<u64> = ws_app()?
+        let _ = c.exchange(UPGRADE)
+        let wire: Vec<u8> = []
+        for s in ["one", "two", "three"] { for b in client_frame(0x1, true, s) { wire.push(b) } }
+        let out: Vec<u8> = on_wire(mut c, wire)
+        assert out == [0x81u8, 3, 'o', 'n', 'e', 0x81, 3, 't', 'w', 'o', 0x81, 5, 't', 'h', 'r', 'e', 'e']
+    }
+}
+
+test "a message split over frames is joined before the handler sees it" {
+    provide { Native } {
+        let c: Ctx<u64> = ws_app()?
+        let _ = c.exchange(UPGRADE)
+        let wire: Vec<u8> = []
+        for b in client_frame(0x1, false, "he") { wire.push(b) }
+        for b in client_frame(0x0, false, "ll") { wire.push(b) }
+        for b in client_frame(0x0, true, "o") { wire.push(b) }
+        assert on_wire(mut c, wire) == [0x81u8, 5, 'h', 'e', 'l', 'l', 'o']
+    }
+}
+
+test "a ping is answered with its payload, and a pong is let be" {
+    provide { Native } {
+        let c: Ctx<u64> = ws_app()?
+        let _ = c.exchange(UPGRADE)
+        assert on_wire(mut c, client_frame(0x9, true, "hi")) == [0x8au8, 2, 'h', 'i']
+        assert on_wire(mut c, client_frame(0xa, true, "hi")).is_empty()
+    }
+}
+
+test "a close is answered with the same code" {
+    provide { Native } {
+        let c: Ctx<u64> = ws_app()?
+        let _ = c.exchange(UPGRADE)
+        assert on_wire(mut c, client_frame(0x8, true, [0x03u8, 0xe8, 'b', 'y', 'e'])) == [0x88u8, 2, 0x03, 0xe8]
+    }
+}
+
+test "a frame the client did not mask ends the connection" {
+    provide { Native } {
+        let c: Ctx<u64> = ws_app()?
+        let _ = c.exchange(UPGRADE)
+        assert on_wire(mut c, [0x81u8, 2, 'h', 'i']) == [0x88u8, 2, 0x03, 0xea]
+    }
+}
+
+test "half a frame waits for the rest" {
+    provide { Native } {
+        let c: Ctx<u64> = ws_app()?
+        let _ = c.exchange(UPGRADE)
+        let whole: Vec<u8> = client_frame(0x1, true, "hello")
+        assert on_wire(mut c, whole.slice(0, 6)).is_empty()
+        assert on_wire(mut c, whole) == [0x81u8, 5, 'h', 'e', 'l', 'l', 'o']
+    }
+}

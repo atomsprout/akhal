@@ -4,7 +4,7 @@ python3 httparena/test.py /path/to/arena     (ports 8080 and 8081 must be free)
 
 These are Akhal's own tests. They do not replace HttpArena's validation of a submitted entry.
 """
-import gzip, http.client, json, os, random, signal, socket, ssl, subprocess, sys, tempfile, threading, time, unittest
+import base64, gzip, hashlib, http.client, json, os, random, signal, socket, ssl, subprocess, sys, tempfile, threading, time, unittest
 
 BIN = os.path.abspath(sys.argv.pop(1))
 RND = random.Random(int(os.environ.get("SEED", time.time_ns())))
@@ -194,6 +194,28 @@ class Entry(unittest.TestCase):
             self.assertTrue(s == 200 and d == body)
             s, _, d = ask("POST", "/echo", iter([body[i:i + 7000] for i in range(0, n, 7000)]), {"Transfer-Encoding": "chunked"}, tls=True)
             self.assertTrue(s == 200 and d == body)
+
+    def test_websocket_echo(self):
+        key = base64.b64encode(os.urandom(16))
+        s = socket.create_connection(("localhost", 8080), timeout=10)
+        self.addCleanup(s.close)
+        s.sendall(b"GET /ws HTTP/1.1\r\nHost: a\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                  b"Sec-WebSocket-Key: %s\r\nSec-WebSocket-Version: 13\r\n\r\n" % key)
+        head = b""
+        while b"\r\n\r\n" not in head:
+            head += s.recv(4096)
+        want = base64.b64encode(hashlib.sha1(key + b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest())
+        self.assertTrue(head.startswith(b"HTTP/1.1 101 ") and b"Sec-WebSocket-Accept: " + want in head)
+        for op, payload in ((1, b"hello"), (2, os.urandom(256))):
+            mask, n = os.urandom(4), len(payload)
+            length = bytes([0x80 | n]) if n < 126 else bytes([0x80 | 126]) + n.to_bytes(2, "big")
+            s.sendall(bytes([0x80 | op]) + length + mask
+                      + bytes(b ^ mask[i % 4] for i, b in enumerate(payload)))
+            head = 2 if n < 126 else 4
+            got = b""
+            while len(got) < head + n:
+                got += s.recv(4096)
+            self.assertEqual((got[0] & 0x0f, got[head:]), (op, payload))
 
     def test_tls_offers_http11(self):
         ctx = ssl._create_unverified_context()

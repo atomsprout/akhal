@@ -2,7 +2,7 @@
 
 ENGINE=epoll tests the epoll engine; without it the server must be on io_uring. PORT moves both ports.
 """
-import io, os, resource, select, signal, socket, ssl, subprocess, sys, tempfile, time, unittest
+import base64, hashlib, io, os, resource, select, signal, socket, ssl, subprocess, sys, tempfile, time, unittest
 
 BIN = os.path.abspath(sys.argv.pop(1))
 PORT = int(os.environ.get("PORT", 18190))
@@ -204,6 +204,90 @@ class Plain(unittest.TestCase):
         s = self.connect()
         s.sendall(post(b"back"))
         self.assertEqual(read_reply(s.makefile("rb")), (200, b"back"))
+
+
+def ws_open(s, path=b"/ws"):
+    key = base64.b64encode(os.urandom(16))
+    s.sendall(b"GET %s HTTP/1.1\r\nHost: a\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+              b"Sec-WebSocket-Key: %s\r\nSec-WebSocket-Version: 13\r\n\r\n" % (path, key))
+    head = b""
+    while b"\r\n\r\n" not in head:
+        chunk = s.recv(4096)
+        assert chunk, "stream ended during the upgrade"
+        head += chunk
+    want = base64.b64encode(hashlib.sha1(key + b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest())
+    return head, want
+
+
+def ws_frame(op, payload, fin=True):
+    key, head = os.urandom(4), bytes([(0x80 if fin else 0) | op])
+    n = len(payload)
+    if n < 126:
+        head += bytes([0x80 | n])
+    elif n < 65536:
+        head += bytes([0x80 | 126]) + n.to_bytes(2, "big")
+    else:
+        head += bytes([0x80 | 127]) + n.to_bytes(8, "big")
+    return head + key + bytes(b ^ key[i % 4] for i, b in enumerate(payload))
+
+
+def ws_read(s):
+    def need(n):
+        got = b""
+        while len(got) < n:
+            chunk = s.recv(n - len(got))
+            assert chunk, "stream ended inside a frame"
+            got += chunk
+        return got
+    first, second = need(2)
+    n = second & 0x7f
+    if n == 126:
+        n = int.from_bytes(need(2), "big")
+    elif n == 127:
+        n = int.from_bytes(need(8), "big")
+    assert not second & 0x80, "a server frame is never masked"
+    return first & 0x0f, need(n) if n else b""
+
+
+class WebSocket(unittest.TestCase):
+    def connect(self):
+        s = socket.create_connection(("127.0.0.1", PORT), timeout=10)
+        self.addCleanup(s.close)
+        head, want = ws_open(s)
+        self.assertTrue(head.startswith(b"HTTP/1.1 101 "), head[:40])
+        self.assertIn(b"Sec-WebSocket-Accept: " + want + b"\r\n", head)
+        return s
+
+    def test_text_and_binary_echo(self):
+        s = self.connect()
+        for op, payload in ((1, b"hello"), (2, os.urandom(256)), (1, b"x" * 70000)):
+            s.sendall(ws_frame(op, payload))
+            self.assertEqual(ws_read(s), (op, payload))
+
+    def test_five_messages_in_a_burst(self):
+        s = self.connect()
+        want = [os.urandom(8).hex().encode() for _ in range(5)]
+        s.sendall(b"".join(ws_frame(1, w) for w in want))
+        self.assertEqual([ws_read(s)[1] for _ in want], want)
+
+    def test_ping_and_clean_close(self):
+        s = self.connect()
+        s.sendall(ws_frame(9, b"hi"))
+        self.assertEqual(ws_read(s), (10, b"hi"))
+        s.sendall(ws_frame(8, (1000).to_bytes(2, "big") + b"validate done"))
+        self.assertEqual(ws_read(s), (8, (1000).to_bytes(2, "big")))
+
+    def test_a_plain_request_to_the_route_is_refused(self):
+        s = socket.create_connection(("127.0.0.1", PORT), timeout=10)
+        self.addCleanup(s.close)
+        s.sendall(b"GET /ws HTTP/1.1\r\nHost: a\r\n\r\n")
+        status = int(s.recv(4096).split()[1])
+        self.assertTrue(400 <= status < 500, status)
+
+    def test_the_server_is_well_after_all_that(self):
+        s = self.connect()
+        s.sendall(ws_frame(1, b"health"))
+        self.assertEqual(ws_read(s), (1, b"health"))
 
 
 class Tls(Plain):

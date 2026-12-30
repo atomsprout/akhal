@@ -52,6 +52,16 @@ pub struct Ctx<S> {
     /// Responses not sent yet.
     priv out: std.bytes.Bytes,
     priv date: [u8; 37],
+    /// The connection speaks WebSocket, and `ws_route` is the route whose handler its messages go
+    /// to. `digest` keeps both with the connection, not with the worker.
+    priv ws: bool,
+    priv ws_route: u64,
+    /// A message of more than one frame, joined; a message of one is read where it lies in `rx`.
+    priv msg: std.bytes.Bytes,
+    priv msg_op: u8,
+    priv msg_from: u64,
+    priv msg_to: u64,
+    priv msg_joined: bool,
 }
 
 /// Runs the next middleware or the handler. Code after `c.next()` runs once the response has been

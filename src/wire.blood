@@ -24,6 +24,7 @@ priv struct Fed { used: u64, after: After }
 
 /// Answers the requests in `c.rx[0..have]` into `c.out`.
 priv fn feed<S>(mut c: Ctx<S>, have: u64, max_body: u64) -> Fed needs { Native } {
+    if c.ws { return feed_ws(mut c, have, max_body) }
     let at: u64 = 0
     while at < have {
         if c.out.len() >= MAX_QUEUED { return Fed { used: at, after: .Paused } }
@@ -111,6 +112,7 @@ priv fn answer<S>(mut c: Ctx<S>) needs { Native } {
         if !allow.is_empty() { c.set("Allow", allow) }
         if status == 204 { c.code = 204 } else { c.text(status, http.reason(status)) }
     }
+    if status == 0 && c.table.is_ws[c.route] { upgrade(mut c); return }
     c.step = c.table.starts[c.route]
     c.stop = c.table.starts[c.route + 1]
     c.next()

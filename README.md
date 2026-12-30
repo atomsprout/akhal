@@ -130,6 +130,19 @@ serves the next request, so it takes about 40% less CPU per request than a `std.
 worker serves others meanwhile. Code after `c.next()` in middleware runs before the wait. Timers
 are the only thing to wait for so far: a call that blocks, blocks its whole worker.
 
+**WebSocket.** `app.ws("/ws", handler)` answers the upgrade itself and then runs `handler` once
+per message:
+
+```blood
+fn echo(mut c: akhal.Ctx<State>) { c.echo_message() }
+```
+
+`c.message()` is the payload, unmasked and joined if it came in fragments, `c.message_is_text()`
+tells text from binary, `c.send_message(true, bytes)` sends one, and `c.echo_message()` sends it
+back with the opcode it arrived with. Akhal answers pings and the close handshake, and refuses a
+request to the route that is no upgrade with 426. The middleware around the route runs for neither
+the upgrade nor the messages.
+
 **Compression.** `app.wrap(akhal.compress)` sends text and JSON as gzip to clients that accept it.
 
 **HTTPS.** Set `tls_port`, `cert` and `key` in `akhal.Options`. OpenSSL does the TLS.
