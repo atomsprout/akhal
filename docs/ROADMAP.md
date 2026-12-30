@@ -15,9 +15,9 @@ The protocol suites, run locally through HttpArena's own `spec.sh`:
 | h2spec 2.6.0 | 144 of 145 |
 | autobahn-testsuite 25.10.1 | 244 of 244 |
 
-Its resilience suite, forty-three attacks in a four-gigabyte box: 33 of 37 counted, nothing killed
-for memory and nothing crashed. Eight are `degraded`, where the liveness request does not get in
-while twenty thousand connections are held; six need a route the entry does not have.
+Its resilience suite, forty-three attacks in a four-gigabyte box: 39 of 43, nothing killed for
+memory and nothing crashed. Eight are `degraded`, where the liveness request does not get in while
+twenty thousand connections are held.
 
 The one h2spec check Akhal does not pass is an invalid HTTP/2 preface, which Akhal answers with an
 HTTP/1.1 status because the port it arrives on serves HTTP/1.1 as well.
@@ -184,15 +184,15 @@ handler reads the call's message and writes its answer by field number, so no ha
 protobuf bytes. Akhal carries the framing, `application/grpc`, and the trailers that end the
 stream, which HTTP/2 learned to send for it. Both profiles pass validation.
 
-### 0.1.4: bodies that are read, not only carried
+### 0.1.4: bodies that are read, not only carried ✅
 
 No profile, and six of HttpArena's resilience attacks: all of them send a body to `POST /parse`, a
 route that reads what it is given rather than echoing it, and an entry without one is not measured
-on them. The entries at the top of that board answer it, which is why their score reads 43 of 43
-where ours reads 33 of 37.
+on them. With it, the suite counts all forty-three attacks for Akhal as it does for the entries at
+the top, and the score went from 33 of 37 to **39 of 43**.
 
-What the route is asked to survive, and so what Akhal has to bring, each with the cap that makes it
-safe rather than the feature that makes it dangerous:
+What the route is asked to survive, and so what Akhal brings, each with the cap that makes it safe
+rather than the feature that makes it dangerous:
 
 | Attack | The body | What answers it |
 |---|---|---|
@@ -203,9 +203,14 @@ safe rather than the feature that makes it dangerous:
 | json-bignum | one numeric literal of thousands of digits | a cap on a number's length, and no arbitrary-precision path to fall into |
 | multipart-flood | tens of thousands of tiny parts | a cap on the part count, and on the whole body |
 
-A body over the cap is answered, not held: 413 and the connection kept. The route is where Akhal
-gains `c.form()`, `c.multipart()` and a request-side `Content-Encoding`, which a framework wants
-whatever a benchmark asks of it.
+A body over the cap is answered, not held: 413 and the connection kept. A body longer than
+`Options.max_body` is now read and dropped, up to 64 MiB of it, so its sender hears that 413 on a
+connection that is still there rather than being cut off while it writes -- which is what a client
+sees when a server answers and closes mid-upload.
+
+Akhal gained `akhal.form_fields`, `akhal.multipart_count`, `akhal.json_shape_ok` and
+`Options.inflate_body`, the room a compressed request body may be given; 0, the default, leaves such
+a body as it arrived, because a server inflates what a client sends only where it means to.
 
 ### 0.2.0: HTTP/3
 

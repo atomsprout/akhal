@@ -10,6 +10,7 @@
 | json | `POST /json?k=` | `c.document`, an `akhal.Document`, reordered in place |
 | json-comp, json-tls | `/json/{count}?m=` | typed values through `c.send`, with the `akhal.compress` middleware |
 | 8gbit | `POST /echo` | `c.body`, `c.bytes` |
+| resilience (parser attacks) | `POST /parse` | `akhal.form_fields`, `akhal.multipart_count`, `akhal.json_shape_ok`, `Options.inflate_body` |
 | echo-ws, echo-ws-pipeline, echo-ws-limited | `/ws` | `c.echo_message`, behind `Routes.ws` |
 | baseline-h2, baseline-h2c | `/baseline2` | the baseline handler, over HTTP/2 |
 | json-h2c | `/json/{count}?m=` | the json-comp handler, over HTTP/2 |

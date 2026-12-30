@@ -93,7 +93,7 @@ Run locally on a 4-CPU VM, one CPU for the server, with the image built from the
 | HTTP/2 conformance | the same run | h2spec 2.6.0 144 of 145 |
 | WebSocket conformance | the same run | autobahn-testsuite 25.10.1 244 of 244 |
 | TLS | part of validation, `tls_check` | pass, certificate replaced under the server without a restart |
-| Resilience | `./scripts/resilience.sh akhal` | 33 of 37, nothing killed for memory and nothing crashed |
+| Resilience | `./scripts/resilience.sh akhal` | 39 of 43, nothing killed for memory and nothing crashed |
 
 ## What is known and not fixed
 
@@ -103,30 +103,28 @@ Three things, none of them a reason to hold the entry back:
    HTTP/1.1 status, because the port it arrives on serves HTTP/1.1 as well as cleartext HTTP/2. A
    server that spoke only HTTP/2 there would close instead. 144 of 145 is where that leaves it.
 2. **Eight resilience attacks are `degraded`**, not `survived`: keepalive-hoard, qvalue-cpu-bomb,
-   cookie-flood, percent-decode-quadratic, range-bomb, rapid-reset, ws-giant-frame and
+   cookie-flood, percent-decode-quadratic, range-bomb, madeyoureset, ws-giant-frame and
    tls-handshake-flood. Each holds about twenty thousand connections, and while it does, the
-   liveness request the harness sends every second often does not get in. Memory stays flat
-   (40 MB, 1.6 GB for rapid-reset) and the server answers again the moment the attack stops. The
-   same eight were degraded before the memory work, on a four-CPU VM; what the board's own box
-   makes of them is for the board to measure.
-3. **Six attacks report `no-endpoint`**: decompression-bomb, decomp-codec-bypass, hashdos,
-   json-nesting-bomb, multipart-flood and json-bignum. All six dial `/parse`, a route that reads a
-   body and parses it -- a compressed one, a form, a multipart body, a hostile JSON number -- and
-   the entry has no such route: it is the profiles' routes and nothing else. They are not counted
-   against the entry, and they are not evidence for it either.
+   liveness request the harness sends every second often does not get in. Memory stays flat and the
+   server answers again the moment the attack stops. On the published results, almost every entry
+   `survived` these same eight on the board's own machine, and the harness's own notes say the
+   liveness probe competes with the attack for ephemeral ports -- here the attacker's client failed
+   12,773 of its own connects in the same run. Read this VM's eight with that in mind; the board
+   measures the entry itself.
 
-On the published results, 27 entries have a resilience score. The ones at the top read 43 of 43,
-not 37 of 37: they answer `/parse`, so all six count for them. Of the eight that are `degraded`
-here, every one is `survived` for almost all of those entries, measured on the board's own machine
--- which is the reason to read this VM's eight with care rather than as a verdict on Akhal. The
-board measures the entry itself; these numbers only say what was seen here.
-
-Raising that score is a piece of work in its own right, for after the entry is in: a `/parse` route
-needs request-body decoding with an inflated-size cap, a form parser, a multipart parser with a
-part cap, and a JSON parser with a depth cap -- each of them the thing the matching attack is
-written to break.
+All forty-three attacks now reach a route of the entry's: the six that used to report
+`no-endpoint` -- decompression-bomb, decomp-codec-bypass, hashdos, json-nesting-bomb,
+multipart-flood and json-bignum -- dial `POST /parse`, which this entry answers, and all six
+survived. That is what took the score from 33 of 37 to 39 of 43, the same denominator the entries
+at the top of that board are measured on.
 
 What was found and fixed while preparing this, all of it in Akhal itself:
+
+- `POST /parse` and what a server needs to answer it safely: a `gzip` or `deflate` request body
+  inflated into room the server chose, a form parser capped at its field count, a multipart counter
+  capped at its parts, and a check that turns away JSON nested too deep or holding a number no one
+  meant to write. A body past `max_body` is read and dropped so its sender hears 413 on a
+  connection that is still there.
 
 - A WebSocket message of several frames belonged to the worker, not to the connection, so a client
   that stopped in the middle left its state on the next connection that worker read. Autobahn went
