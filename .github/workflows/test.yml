@@ -1,0 +1,64 @@
+# Checks the framework, runs its unit tests, and drives real servers on io_uring and on epoll.
+name: Test
+
+on:
+  push:
+    branches: [main]
+    paths-ignore: ['**.md', 'site/**']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: test-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    # On the machine itself and not in a container, whose seccomp profile would forbid io_uring.
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+    env:
+      BLOOD: 0.0.26
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the C libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang-18 lld-18 curl libdeflate-dev libnghttp2-dev \
+            libssl-dev liburing-dev nghttp2-client openssl
+          sudo ln -sf /usr/bin/clang-18 /usr/local/bin/clang
+          sudo ln -sf /usr/bin/ld.lld-18 /usr/local/bin/ld.lld
+      - name: Install Blood
+        run: |
+          case "$(uname -m)" in
+            x86_64) arch=x86_64; sum=48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6 ;;
+            aarch64) arch=arm64; sum=5dfb7513c951b806aa32caf6c2bfedefd07e509571634624f5f27062ad219870 ;;
+          esac
+          curl -fsSL -o /tmp/blood.tar.gz "https://github.com/anomalyco/blood/releases/download/v$BLOOD/blood-$BLOOD-linux-$arch.tar.gz"
+          echo "$sum  /tmp/blood.tar.gz" | sha256sum -c -
+          sudo mkdir -p /opt/blood
+          sudo tar xzf /tmp/blood.tar.gz -C /opt/blood
+          echo /opt/blood >> "$GITHUB_PATH"
+      - run: blood check
+      - run: blood test
+      - name: Build the servers
+        run: |
+          mkdir -p out
+          blood build live.main -o out/live
+          blood build arena.main -o out/arena
+          for e in hello notes login upload events; do blood build $e.main -o out/$e; done
+      - name: Drive a server on io_uring
+        run: python3 tests/server_test.py out/live
+      - name: Drive a server on epoll
+        run: ENGINE=epoll python3 tests/server_test.py out/live
+      - name: Drive the examples
+        run: python3 tests/examples_test.py out
+      - name: Drive the HttpArena entry
+        run: python3 httparena/test.py out/arena
