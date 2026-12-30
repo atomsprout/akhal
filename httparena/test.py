@@ -217,6 +217,24 @@ class Entry(unittest.TestCase):
                 got += s.recv(4096)
             self.assertEqual((got[0] & 0x0f, got[head:]), (op, payload))
 
+    def test_http2_on_the_ports_the_profiles_use(self):
+        for url in ("http://localhost:8082/baseline2?a=13&b=42", "http://localhost:8082/json/1?m=1"):
+            out = subprocess.run(["curl", "-s", "--http2-prior-knowledge", "-o", "/dev/null",
+                                  "-w", "%{http_version} %{http_code}", url],
+                                 capture_output=True, timeout=30)
+            self.assertEqual(out.stdout, b"2 200", url)
+        out = subprocess.run(["curl", "-sk", "--http2", "https://localhost:8443/baseline2?a=13&b=42",
+                              "-w", " %{http_version}"], capture_output=True, timeout=30)
+        self.assertEqual(out.stdout, b"55 2")
+
+    def test_the_h2_ports_serve_the_json_workload(self):
+        out = subprocess.run(["curl", "-s", "--http2-prior-knowledge",
+                              "http://localhost:8082/json/3?m=5"], capture_output=True, timeout=30)
+        page = json.loads(out.stdout)
+        self.assertEqual(page["count"], 3)
+        for item in page["items"]:
+            self.assertEqual(item["total"], item["price"] * item["quantity"] * 5)
+
     def test_tls_offers_http11(self):
         ctx = ssl._create_unverified_context()
         ctx.set_alpn_protocols(["h2", "http/1.1"])

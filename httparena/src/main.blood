@@ -20,7 +20,8 @@ struct Page { items: Vec<Priced>, count: u64 }
 /// the last response held, and the others in reverse order.
 struct State { items: Vec<Priced>, rest: Vec<Priced> }
 
-/// `GET` or `POST /baseline11?a=1&b=2`: a + b, plus the number in the body.
+/// `GET` or `POST /baseline11?a=1&b=2`: a + b, plus the number in the body. `/baseline2` is the
+/// same endpoint for the HTTP/2 profiles, which ask for it by that name.
 fn sum(mut c: akhal.Ctx<State>) {
     let body: Option<i64> = if c.method() is .Post { akhal.parse_i64(c.body()) } else { .Some(0) }
     if c.query_i64("a") is .Some(a) {
@@ -101,6 +102,8 @@ pub fn main() -> u8 {
     let r: akhal.Routes<State> = akhal.routes()
     r.get("/baseline11", sum)
     r.post("/baseline11", sum)
+    r.get("/baseline2", sum)
+    r.post("/baseline2", sum)
     r.get("/delay/{ms}", delay)
     r.post("/json", reorder_document)
     r.post("/echo", echo)
@@ -115,6 +118,9 @@ pub fn main() -> u8 {
         }
         let o: akhal.Options = akhal.Options {
             tls_port: 8081,
+            // 8082 takes cleartext HTTP/2, which needs no setting of its own, and 8443 offers
+            // HTTP/2 in the TLS handshake.
+            listen: [akhal.Listen { port: 8082 }, akhal.Listen { port: 8443, tls: true, h2: true }],
             cert: std.sys.Env.var("TLS_CERT") ?? "/certs/server.crt",
             key: std.sys.Env.var("TLS_KEY") ?? "/certs/server.key",
         }

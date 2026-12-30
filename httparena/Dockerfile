@@ -27,5 +27,5 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=build /arena /arena
 ENV LD_PRELOAD=libmimalloc.so.2
-EXPOSE 8080 8081
+EXPOSE 8080 8081 8082 8443
 ENTRYPOINT ["/arena"]
