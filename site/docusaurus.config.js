@@ -1,0 +1,90 @@
+// The project's site at https://akhal.dev, built by site/build.sh and published to GitHub Pages
+// by .github/workflows/pages.yml. The guide's pages are the repository's own Markdown, copied
+// into docs/ by that script; the blog and the first page live here.
+import { themes } from 'prism-react-renderer'
+
+/** @type {import('@docusaurus/types').Config} */
+export default {
+  title: 'Akhal',
+  tagline: 'An Express-style HTTP framework for Blood, built for speed.',
+  favicon: 'favicon.svg',
+  url: 'https://akhal.dev',
+  baseUrl: '/',
+  organizationName: 'atomsprout',
+  projectName: 'akhal',
+  onBrokenLinks: 'throw',
+  onBrokenMarkdownLinks: 'warn',
+  i18n: { defaultLocale: 'en', locales: ['en'] },
+  markdown: { mermaid: false },
+  presets: [
+    ['classic', {
+      docs: {
+        path: 'docs',
+        routeBasePath: 'guide',
+        sidebarPath: './sidebars.js',
+        editUrl: 'https://github.com/atomsprout/akhal/tree/main/',
+      },
+      blog: {
+        path: 'blog',
+        routeBasePath: 'blog',
+        blogTitle: 'The Akhal blog',
+        blogDescription: 'What is being built, and what the numbers say.',
+        showReadingTime: true,
+        feedOptions: { type: 'all', title: 'Akhal', copyright: 'MIT licensed.' },
+        onUntruncatedBlogPosts: 'ignore',
+      },
+      theme: { customCss: './src/css/custom.css' },
+    }],
+  ],
+  themeConfig: {
+    image: 'favicon.svg',
+    colorMode: { defaultMode: 'dark', disableSwitch: true, respectPrefersColorScheme: false },
+    navbar: {
+      title: 'Akhal',
+      logo: { alt: 'Akhal', src: 'favicon.svg' },
+      items: [
+        { to: '/guide/', label: 'Guide', position: 'left' },
+        { to: '/guide/roadmap', label: 'Roadmap', position: 'left' },
+        { to: '/blog', label: 'Blog', position: 'left' },
+        { to: '/guide/httparena', label: 'HttpArena', position: 'left' },
+        { href: 'https://github.com/atomsprout/akhal', label: 'GitHub', position: 'right' },
+      ],
+    },
+    footer: {
+      style: 'dark',
+      links: [
+        {
+          title: 'Docs',
+          items: [
+            { label: 'Guide', to: '/guide/' },
+            { label: 'Roadmap', to: '/guide/roadmap' },
+            { label: 'HttpArena entry', to: '/guide/httparena' },
+          ],
+        },
+        {
+          title: 'More',
+          items: [
+            { label: 'Blog', to: '/blog' },
+            { label: 'GitHub', href: 'https://github.com/atomsprout/akhal' },
+            { label: 'Blood', href: 'https://github.com/anomalyco/blood' },
+          ],
+        },
+      ],
+      copyright: 'MIT licensed. A prototype: APIs will change.',
+    },
+    prism: {
+      theme: themes.vsDark,
+      darkTheme: themes.vsDark,
+      additionalLanguages: ['rust', 'bash', 'json', 'toml'],
+    },
+  },
+  plugins: [
+    // Lets a page hold its markup as plain HTML, which `?raw` imports as a string.
+    () => ({
+      name: 'akhal-raw-html',
+      configureWebpack: () => ({
+        module: { rules: [{ resourceQuery: /raw/, type: 'asset/source' }] },
+      }),
+    }),
+  ],
+}

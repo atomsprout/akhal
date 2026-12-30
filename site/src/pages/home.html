@@ -1,53 +1,9 @@
-<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Akhal — an Express-style HTTP framework for Blood</title>
-<meta name="description" content="Akhal is an Express-style HTTP framework for Blood: routes,
-middleware and context over io_uring, with HTTP/2, WebSocket, gRPC and TLS 1.3.">
-<link rel="icon" href="favicon.svg" type="image/svg+xml">
-<link rel="stylesheet" href="styles.css">
-<meta property="og:title" content="Akhal — an Express-style HTTP framework for Blood">
-<meta property="og:description" content="Routes, middleware and context over io_uring, with
-HTTP/2, WebSocket, gRPC and TLS 1.3.">
-<meta property="og:type" content="website">
-<meta property="og:url" content="https://akhal.dev/">
-</head>
-<body>
-
-<header>
-  <div class="wrap bar">
-    <a class="mark" href="/">
-      <svg viewBox="12 16 76 78" fill="none" aria-hidden="true">
-        <path d="M26 86 L26 54 A 24 24 0 1 1 74 54 L74 86" stroke="url(#mark)"
-          stroke-width="15" stroke-linecap="round" stroke-linejoin="round"/>
-        <defs>
-          <linearGradient id="mark" x1="0" y1="0" x2="1" y2="1">
-            <stop offset="0" stop-color="#b26a2c"/>
-            <stop offset="0.45" stop-color="#f3d68f"/>
-            <stop offset="1" stop-color="#b26a2c"/>
-          </linearGradient>
-        </defs>
-      </svg>
-      Akhal
-    </a>
-    <nav>
-      <a href="/guide/">Guide</a>
-      <a class="minor" href="/guide/#install">Install</a>
-      <a class="minor" href="#speed">Benchmarks</a>
-      <a class="minor" href="/guide/docs/ROADMAP.html">Roadmap</a>
-      <a href="https://github.com/atomsprout/akhal">GitHub</a>
-    </nav>
-  </div>
-</header>
-
 <main>
 
-<div class="hero wrap">
-  <div class="hero-grid">
+<div class="ah-hero wrap">
+  <div class="ah-hero-grid">
     <div>
-      <span class="tag"><b>Prototype</b> · Blood 0.0.26 · Linux</span>
+      <span class="ah-tag"><b>Prototype</b> · Blood 0.0.26 · Linux</span>
       <p class="name"><span class="sheen">Akhal</span></p>
       <h1>Express-style routes, at io_uring speed.</h1>
       <p class="lede">
@@ -56,9 +12,9 @@ HTTP/2, WebSocket, gRPC and TLS 1.3.">
         shared io_uring buffer ring. HTTP/1.1, HTTP/2, WebSocket, gRPC and TLS 1.3, from
         one <code>serve</code>.
       </p>
-      <div class="buttons">
-        <a class="button first" href="/guide/">Read the guide</a>
-        <a class="button second" href="https://github.com/atomsprout/akhal">View the source</a>
+      <div class="ah-buttons">
+        <a class="ah-button ah-first" href="/guide/">Read the guide</a>
+        <a class="ah-button ah-second" href="https://github.com/atomsprout/akhal">View the source</a>
       </div>
       <div class="install">
         <span class="dollar">$</span>
@@ -66,7 +22,7 @@ HTTP/2, WebSocket, gRPC and TLS 1.3.">
       </div>
     </div>
 
-    <div class="code">
+    <div class="ah-code">
       <div class="head">
         <i class="dot"></i><i class="dot"></i><i class="dot"></i><span>hello.blood</span>
       </div>
@@ -95,19 +51,19 @@ HTTP/2, WebSocket, gRPC and TLS 1.3.">
   <div class="numbers">
     <div class="number">
       <div class="big">105 ns</div>
-      <div class="small">in user space for a small <code>GET</code>, with 1 route or 500</div>
+      <div class="ah-small">in user space for a small <code>GET</code>, with 1 route or 500</div>
     </div>
     <div class="number">
       <div class="big">6.0 µs</div>
-      <div class="small">of server CPU per baseline request, against cinatra's 7.8</div>
+      <div class="ah-small">of server CPU per baseline request, against cinatra's 7.8</div>
     </div>
     <div class="number">
       <div class="big">123</div>
-      <div class="small">HttpArena validation checks pass, none failed</div>
+      <div class="ah-small">HttpArena validation checks pass, none failed</div>
     </div>
     <div class="number">
       <div class="big">5</div>
-      <div class="small">protocols: HTTP/1.1, HTTP/2, h2c, WebSocket, gRPC</div>
+      <div class="ah-small">protocols: HTTP/1.1, HTTP/2, h2c, WebSocket, gRPC</div>
     </div>
   </div>
 </div>
@@ -118,64 +74,64 @@ HTTP/2, WebSocket, gRPC and TLS 1.3.">
     One worker process per CPU, each with its own io_uring, its own listeners and no lock between
     them. Nothing in a request's path allocates where it can borrow instead.
   </p>
-  <div class="cards">
-    <div class="card">
+  <div class="ah-cards">
+    <div class="ah-card">
       <h3><svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M4 6h7M4 12h16M4 18h11" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>Routes and parameters</h3>
       <p>
         A compiled router with <code>{name}</code> and <code>*rest</code>, matched without
         allocating, and <code>c.param</code> to read what it captured.
       </p>
     </div>
-    <div class="card">
+    <div class="ah-card">
       <h3><svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M4 7h6l4 10h6" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><circle cx="19" cy="7" r="2" stroke="currentColor" stroke-width="2"/></svg>Middleware that composes</h3>
       <p>
         <code>app.wrap(layer)</code> around every route or a group of them, each layer calling
         <code>c.next()</code>, with state of your own in <code>c.state</code>.
       </p>
     </div>
-    <div class="card">
+    <div class="ah-card">
       <h3><svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M12 3v18M5 7l14 10M19 7L5 17" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>io_uring, with epoll behind it</h3>
       <p>
         Multishot accept and recv over a shared buffer ring, and the same server on epoll where
         io_uring is not there.
       </p>
     </div>
-    <div class="card">
+    <div class="ah-card">
       <h3><svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>HTTP/2 and h2c</h3>
       <p>
         Frames, streams, HPACK and flow control. ALPN picks it over TLS; prior knowledge picks it
         on the port that already serves HTTP/1.1.
       </p>
     </div>
-    <div class="card">
+    <div class="ah-card">
       <h3><svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M3 12h4l3 6 4-12 3 6h4" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>WebSocket</h3>
       <p>
         <code>app.ws(path, handler)</code>: Akhal answers the upgrade and your handler runs once per
         message, on the same connection loop.
       </p>
     </div>
-    <div class="card">
+    <div class="ah-card">
       <h3><svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><circle cx="12" cy="12" r="3" stroke="currentColor" stroke-width="2"/><path d="M12 3v4M12 17v4M3 12h4M17 12h4" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>gRPC</h3>
       <p>
         <code>app.rpc(method, handler)</code>: unary calls over HTTP/2, the message read by field
         number, and the trailers Akhal's to carry.
       </p>
     </div>
-    <div class="card">
+    <div class="ah-card">
       <h3><svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><rect x="5" y="10" width="14" height="10" rx="2" stroke="currentColor" stroke-width="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3" stroke="currentColor" stroke-width="2"/></svg>TLS 1.3</h3>
       <p>
         OpenSSL through a BIO of Akhal's own, so a handshake costs no thread and no copy more than
         it must.
       </p>
     </div>
-    <div class="card">
+    <div class="ah-card">
       <h3><svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M6 3h7l5 5v13H6z" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/><path d="M13 3v5h5" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/></svg>Static files</h3>
       <p>
         <code>app.files(prefix, dir)</code> sends the <code>.br</code> or <code>.gz</code> beside a
         file, and follows the disk on every request.
       </p>
     </div>
-    <div class="card">
+    <div class="ah-card">
       <h3><svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M9 4H7a2 2 0 0 0-2 2v4l-2 2 2 2v4a2 2 0 0 0 2 2h2M15 4h2a2 2 0 0 1 2 2v4l2 2-2 2v4a2 2 0 0 1-2 2h-2" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>JSON, gzip and Brotli</h3>
       <p>
         Documents read and written in place, and a body compressed only where the client said it
@@ -189,7 +145,7 @@ HTTP/2, WebSocket, gRPC and TLS 1.3.">
   <h2>How it reads</h2>
   <p class="sub">The same context carries a request whichever protocol brought it.</p>
   <div class="pair">
-    <div class="code">
+    <div class="ah-code">
       <div class="head"><i class="dot"></i><span>a WebSocket echo</span></div>
 <pre><code><span class="k">fn</span> <span class="f">echo</span>(<span class="k">mut</span> c: akhal.<span class="t">Ctx</span>&lt;<span class="t">State</span>&gt;) {
     c.<span class="f">echo_message</span>()
@@ -198,7 +154,7 @@ HTTP/2, WebSocket, gRPC and TLS 1.3.">
 app.<span class="f">ws</span>(<span class="s">"/ws"</span>, echo)
 </code></pre>
     </div>
-    <div class="code">
+    <div class="ah-code">
       <div class="head"><i class="dot"></i><span>a unary gRPC method</span></div>
 <pre><code><span class="k">fn</span> <span class="f">get_sum</span>(<span class="k">mut</span> c: akhal.<span class="t">Ctx</span>&lt;<span class="t">State</span>&gt;) {
     <span class="k">let</span> a: <span class="t">i64</span> = c.<span class="f">field_i64</span>(<span class="s">1</span>) ?? <span class="s">0</span>
@@ -209,7 +165,7 @@ app.<span class="f">ws</span>(<span class="s">"/ws"</span>, echo)
 app.<span class="f">rpc</span>(<span class="s">"/benchmark.BenchmarkService/GetSum"</span>, get_sum)
 </code></pre>
     </div>
-    <div class="code">
+    <div class="ah-code">
       <div class="head"><i class="dot"></i><span>middleware, and state</span></div>
 <pre><code><span class="k">fn</span> <span class="f">server_name</span>(<span class="k">mut</span> c: akhal.<span class="t">Ctx</span>&lt;<span class="t">State</span>&gt;) {
     c.<span class="f">set</span>(<span class="s">"Server"</span>, <span class="s">"akhal"</span>)
@@ -219,7 +175,7 @@ app.<span class="f">rpc</span>(<span class="s">"/benchmark.BenchmarkService/GetS
 app.<span class="f">wrap</span>(server_name)
 </code></pre>
     </div>
-    <div class="code">
+    <div class="ah-code">
       <div class="head"><i class="dot"></i><span>more than one port</span></div>
 <pre><code>akhal.<span class="f">serve_with</span>(state, app, akhal.<span class="t">Options</span> {
     listen: [
@@ -259,7 +215,7 @@ app.<span class="f">wrap</span>(server_name)
     is ranked apart. Runs on this VM differ by 10% and more, and HttpArena's own 64-core machine
     may order them differently. The project has no HttpArena result yet — the numbers above are
     its own, taken on 2026-12-29 and 2026-12-30, and the
-    <a href="/guide/docs/ROADMAP.html">roadmap</a> says how.
+    <a href="/guide/roadmap">roadmap</a> says how.
   </p>
 </section>
 
@@ -268,9 +224,9 @@ app.<span class="f">wrap</span>(server_name)
   <p class="sub">
     You need Linux, Blood 0.0.26 and clang. Everything else Akhal brings with it.
   </p>
-  <div class="buttons">
-    <a class="button first" href="/guide/">The guide</a>
-    <a class="button second" href="/guide/httparena/README.html">The HttpArena entry</a>
+  <div class="ah-buttons">
+    <a class="ah-button ah-first" href="/guide/">The guide</a>
+    <a class="ah-button ah-second" href="/guide/httparena">The HttpArena entry</a>
   </div>
   <p class="note">
     The name is the Akhal-Teke, a horse bred for speed and endurance, and for a coat that catches
@@ -279,17 +235,3 @@ app.<span class="f">wrap</span>(server_name)
 </section>
 
 </main>
-
-<footer>
-  <div class="wrap foot">
-    <span>MIT licensed. A prototype: APIs will change.</span>
-    <nav>
-      <a href="/guide/">Guide</a>
-      <a class="minor" href="/guide/docs/ROADMAP.html">Roadmap</a>
-      <a href="https://github.com/atomsprout/akhal">GitHub</a>
-    </nav>
-  </div>
-</footer>
-
-</body>
-</html>

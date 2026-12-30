@@ -1,0 +1,160 @@
+/* The Akhal-Teke's colours: a dark bay coat, and the metallic sheen the breed is known for.
+   The first page and the guide share them, so the site reads as one place. */
+:root {
+  --bay: #120f0a;
+  --bay-soft: #1a150f;
+  --bay-card: #1e1811;
+  --line: #322718;
+  --sand: #e9ddc6;
+  --sand-dim: #b6a98f;
+  --gold: #d8a24a;
+  --gold-bright: #f3d68f;
+  --copper: #b26a2c;
+  --ink: #0c0a07;
+  --radius: 14px;
+  --sans: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Inter, Roboto, Helvetica, Arial,
+    sans-serif;
+  --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
+
+  --ifm-font-family-base: var(--sans);
+  --ifm-font-family-monospace: var(--mono);
+  --ifm-font-size-base: 16px;
+  --ifm-line-height-base: 1.7;
+  --ifm-background-color: var(--bay);
+  --ifm-background-surface-color: var(--bay-soft);
+  --ifm-color-primary: var(--gold);
+  --ifm-color-primary-dark: var(--copper);
+  --ifm-color-primary-darker: #a05f26;
+  --ifm-color-primary-darkest: #7d4a1e;
+  --ifm-color-primary-light: var(--gold-bright);
+  --ifm-color-primary-lighter: #f7e2ab;
+  --ifm-color-primary-lightest: #fbeec9;
+  --ifm-font-color-base: var(--sand);
+  --ifm-heading-color: var(--sand);
+  --ifm-link-color: var(--gold-bright);
+  --ifm-link-hover-color: var(--gold);
+  --ifm-navbar-height: 62px;
+  --ifm-navbar-background-color: rgba(18, 15, 10, 0.72);
+  --ifm-navbar-link-color: var(--sand-dim);
+  --ifm-navbar-link-hover-color: var(--gold-bright);
+  --ifm-footer-background-color: var(--bay-soft);
+  --ifm-footer-color: #8d8270;
+  --ifm-footer-link-color: var(--sand-dim);
+  --ifm-footer-title-color: var(--gold);
+  --ifm-menu-color: var(--sand-dim);
+  --ifm-menu-color-active: var(--gold-bright);
+  --ifm-menu-color-background-active: var(--bay-card);
+  --ifm-menu-color-background-hover: var(--bay-soft);
+  --ifm-toc-border-color: var(--line);
+  --ifm-hr-border-color: var(--line);
+  --ifm-table-border-color: var(--line);
+  --ifm-table-stripe-background-color: var(--bay-soft);
+  --ifm-code-font-size: 93%;
+  --ifm-code-background: var(--bay-card);
+  --ifm-pre-background: var(--ink);
+  --ifm-blockquote-color: var(--sand-dim);
+  --ifm-blockquote-border-color: var(--gold);
+  --ifm-breadcrumb-color-active: var(--gold-bright);
+  --ifm-container-width-xl: 1120px;
+  --docusaurus-highlighted-code-line-bg: rgba(216, 162, 74, 0.14);
+  --doc-sidebar-width: 272px;
+}
+
+/* The glow of a coat catching the light, behind the first screen. */
+body::before {
+  content: "";
+  position: fixed;
+  inset: -20vh -10vw auto;
+  height: 90vh;
+  background:
+    radial-gradient(60% 55% at 50% 0%, rgba(216, 162, 74, 0.18), transparent 70%),
+    radial-gradient(40% 40% at 80% 10%, rgba(178, 106, 44, 0.12), transparent 70%);
+  pointer-events: none;
+  z-index: 0;
+}
+#__docusaurus { position: relative; z-index: 1; }
+
+/* ---- the bar at the top */
+
+.navbar {
+  backdrop-filter: blur(12px);
+  border-bottom: 1px solid var(--line);
+  box-shadow: none;
+}
+.navbar__title { font-weight: 650; letter-spacing: 0.01em; color: var(--sand); }
+.navbar__logo { height: 22px; width: 22px; }
+.navbar__link { font-size: 15px; }
+.navbar-sidebar { background: var(--bay-soft); }
+
+/* ---- the guide */
+
+.theme-doc-markdown { max-width: 46rem; }
+.markdown h1 { font-size: 2.15rem; letter-spacing: -0.015em; }
+.markdown h2 {
+  font-size: 1.4rem;
+  margin-top: 2.6rem;
+  padding-top: 1.6rem;
+  border-top: 1px solid var(--line);
+}
+.markdown h3 { font-size: 1.1rem; color: var(--gold); }
+.markdown > p { color: #d9ccb5; }
+.markdown li { color: #d9ccb5; }
+
+.menu { padding: 1.2rem 0.75rem 2rem; font-size: 15px; }
+.menu__link { border-radius: 8px; }
+.menu__link--active { font-weight: 600; }
+.theme-doc-sidebar-container { border-right: 1px solid var(--line) !important; }
+
+.table-of-contents { border-left: 1px solid var(--line); font-size: 13.5px; }
+.table-of-contents__link:hover { color: var(--gold-bright); }
+
+code {
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  color: var(--gold-bright);
+  padding: 0.1rem 0.35rem;
+}
+.theme-code-block {
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  box-shadow: none !important;
+}
+.theme-code-block code { border: 0; color: inherit; padding: 0; }
+pre code { font-size: 13.5px; line-height: 1.7; }
+
+.alert {
+  border: 1px solid var(--line);
+  border-left: 3px solid var(--gold);
+  border-radius: 10px;
+  background: var(--bay-soft);
+  color: var(--sand);
+}
+
+table { display: table; width: 100%; }
+thead tr { background: transparent; }
+th { color: var(--gold); font-weight: 600; font-size: 13.5px; }
+th, td { border-color: var(--line); }
+
+.pagination-nav__link {
+  border-color: var(--line);
+  border-radius: var(--radius);
+  background: var(--bay-soft);
+}
+.pagination-nav__sublabel { color: var(--sand-dim); }
+
+/* ---- the blog */
+
+.blog-wrapper article { padding-bottom: 1rem; }
+.blog-wrapper header h2 a { color: var(--sand); }
+.blog-wrapper header h2 a:hover { color: var(--gold-bright); text-decoration: none; }
+
+.footer, .footer--dark {
+  border-top: 1px solid var(--line);
+  background: var(--bay-soft);
+  --ifm-footer-background-color: var(--bay-soft);
+  --ifm-footer-color: #8d8270;
+  --ifm-footer-link-color: var(--sand-dim);
+  --ifm-footer-title-color: var(--gold);
+}
+.footer__title { font-size: 13px; letter-spacing: 0.04em; text-transform: uppercase; }
+.footer__link-item:hover { color: var(--gold-bright); }
