@@ -16,6 +16,7 @@
 | static-h2 | `/static/*` | `Routes.files`, which sends the `.br` or `.gz` beside a file |
 | unary-grpc | `/benchmark.BenchmarkService/GetSum` | `Routes.rpc`, over h2c on 8080 |
 | unary-grpc-tls | `/benchmark.BenchmarkService/GetSum` | the same, over TLS on 8443 |
+| spec (h1, h2, ws) | `/spec`, `/spec/headers`, `/ws` | the compliance suites' route, on the same listeners |
 
 ## Declarations
 

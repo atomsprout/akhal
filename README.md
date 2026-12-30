@@ -143,6 +143,9 @@ Handlers do not change: a request is turned into the HTTP/1.1 head it stands for
 parameters, middleware and `Ctx` behave the same whichever version carried it. Akhal keeps the
 streams, HPACK and the flow control windows to itself. `Routes.ws` is HTTP/1.1 only.
 
+**Routing.** `app.get`, `.post`, `.put`, `.patch`, `.delete` and `.options` take a path with
+`{name}` and `*rest`; a `HEAD` is answered by the route's `GET`, without the body.
+
 **Static files.** `app.files("/static", "/var/www")` answers from a directory, with the type the
 file's name says and the `.br` or `.gz` beside it where the client takes one. What a worker has
 read it keeps, and it looks at the file's size and the time of its last change on every request, so

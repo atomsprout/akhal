@@ -87,6 +87,26 @@ fn reorder_document(mut c: akhal.Ctx<State>) {
 /// `GET /ws`: every message back as it came.
 fn echo_ws(mut c: akhal.Ctx<State>) { c.echo_message() }
 
+/// The compliance suites' route. Nothing here is measured; it is the same listeners, the same
+/// parser and the same middleware as the routes that are.
+fn spec(mut c: akhal.Ctx<State>) { c.text(200, "spec ok") }
+
+fn spec_echo(mut c: akhal.Ctx<State>) {
+    let body: Vec<u8> = c.body().to_vec()
+    c.bytes(200, "application/octet-stream", body)
+}
+
+fn spec_options(mut c: akhal.Ctx<State>) {
+    c.set("Allow", "GET, HEAD, POST, OPTIONS")
+    c.text(200, "")
+}
+
+/// Every field of the request, as the server stored it.
+fn spec_headers(mut c: akhal.Ctx<State>) {
+    let lines: Vec<u8> = c.header_lines().to_vec()
+    c.bytes(200, "text/plain", lines)
+}
+
 /// GetSum of benchmark.proto: SumRequest's two fields, and SumReply's one.
 fn get_sum(mut c: akhal.Ctx<State>) {
     let a: i64 = c.field_i64(1) ?? 0
@@ -120,6 +140,11 @@ pub fn main() -> u8 {
     provide { std.sys.Host, akhal.Native } {
         r.files("/static", std.sys.Env.var("STATIC") ?? "/data/static")
         r.rpc("/benchmark.BenchmarkService/GetSum", get_sum)
+        r.get("/spec", spec)
+        r.post("/spec", spec_echo)
+        r.options("/spec", spec_options)
+        r.get("/spec/headers", spec_headers)
+        r.post("/spec/headers", spec_headers)
         let dataset: str = std.sys.Env.var("DATASET") ?? "/data/dataset.json"
         let all: Vec<Product> = try { load(dataset)? } catch {
             std.sys.IoError { .. } => { std.sys.Stdio.eprintln("arena: cannot read $dataset"); return 1 },

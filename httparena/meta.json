@@ -15,5 +15,6 @@
     "echo-ws", "echo-ws-pipeline", "echo-ws-limited",
     "baseline-h2", "baseline-h2c", "json-h2c", "static-h2", "unary-grpc", "unary-grpc-tls"
   ],
+  "spec": ["h1", "h2", "ws"],
   "maintainers": []
 }

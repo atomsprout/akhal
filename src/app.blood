@@ -27,6 +27,7 @@ pub fn Routes.post<S>(mut r: Routes<S>, path: str, handler: fn(mut Ctx<S>)) { r.
 pub fn Routes.put<S>(mut r: Routes<S>, path: str, handler: fn(mut Ctx<S>)) { r.on(.Put, path, handler) }
 pub fn Routes.patch<S>(mut r: Routes<S>, path: str, handler: fn(mut Ctx<S>)) { r.on(.Patch, path, handler) }
 pub fn Routes.delete<S>(mut r: Routes<S>, path: str, handler: fn(mut Ctx<S>)) { r.on(.Delete, path, handler) }
+pub fn Routes.options<S>(mut r: Routes<S>, path: str, handler: fn(mut Ctx<S>)) { r.on(.Options, path, handler) }
 
 /// Adds every route of `inner` under `prefix`, behind the middleware `r` has so far.
 pub fn Routes.mount<S>(mut r: Routes<S>, prefix: str, inner: Routes<S>) {
