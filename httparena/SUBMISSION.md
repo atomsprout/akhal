@@ -42,7 +42,10 @@ cp -r /path/to/akhal/httparena/. frameworks/akhal/
 rm -f frameworks/akhal/test.py frameworks/akhal/SUBMISSION.md
 ```
 
-3. Check it the way the board does, from the clone:
+3. Check it the way the board does, from the clone. It wants Docker and the network: the image
+   downloads Blood 0.0.26 and clones Akhal at the pinned commit, which takes a few minutes the
+   first time. These steps were run here exactly as they are written, from a fresh copy: the
+   image built and validation came back 162 passed, 0 failed.
 
 ```bash
 ./scripts/validate.sh akhal
