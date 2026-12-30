@@ -25,6 +25,15 @@ priv struct Fed { used: u64, after: After }
 /// Answers the requests in `c.rx[0..have]` into `c.out`.
 priv fn feed<S>(mut c: Ctx<S>, have: u64, max_body: u64) -> Fed needs { Native } {
     if c.ws { return feed_ws(mut c, have, max_body) }
+    if c.h2_on { return feed_h2(mut c, have, max_body) }
+    // An HTTP/2 connection opens with a preface no HTTP/1.1 request can begin with.
+    let preface: [u8] = H2_PREFACE
+    if have < preface.len {
+        if same(c.rx.view_range(0, have), H2_PREFACE[0..have]) { return Fed { used: 0, after: .More } }
+    } else if same(c.rx.view_range(0, preface.len), H2_PREFACE) {
+        c.h2_on = true
+        return feed_h2(mut c, have, max_body)
+    }
     let at: u64 = 0
     while at < have {
         if c.out.len() >= MAX_QUEUED { return Fed { used: at, after: .Paused } }
@@ -121,6 +130,7 @@ priv fn answer<S>(mut c: Ctx<S>) needs { Native } {
 
 priv fn write_response<S>(mut c: Ctx<S>) needs { Native } {
     if c.squeeze { squeeze_body(mut c) }
+    if c.h2_stream != 0 { h2_answer(mut c, c.h2_stream); return }
     let line: str = http.status_line(c.code)
     if line.is_empty() || c.code < 200 {
         // A status without a reason phrase is legal, one outside 200..=599 is a bug in the handler.

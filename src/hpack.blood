@@ -1,0 +1,135 @@
+/// HPACK, the header compression of HTTP/2 (RFC 7541). Akhal decodes everything a client may
+/// send, dynamic table and Huffman included, and encodes its own fields with the static table.
+namespace akhal
+
+/// The peer's dynamic table, and what its SETTINGS allow it to grow to.
+priv struct FieldTable {
+    /// Entries oldest first, so index 62 is the last of them.
+    names: Vec<str>,
+    values: Vec<str>,
+    bytes: u64,
+    max: u64 = 4096,
+    /// What our own SETTINGS allow; the peer may not raise its table past this.
+    limit: u64 = 4096,
+}
+
+priv fn field_table() -> FieldTable { FieldTable { names: [], values: [], bytes: 0 } }
+
+@derive(Show)
+priv enum Hpacked {
+    /// The field block does not follow RFC 7541.
+    Bad,
+}
+
+/// Reads an integer of a prefix of `bits`, which `at` points at; `at` ends past it.
+priv fn hpack_int(block: [u8], mut at: u64, bits: u64) -> u64 fails { Hpacked } {
+    if at >= block.len { fail .Bad }
+    let top: u64 = (1u64 << bits) - 1
+    let n: u64 = (block[at] & top.to_u8()).to_u64()
+    at += 1
+    if n < top { return n }
+    let shift: u64 = 0
+    loop {
+        if at >= block.len || shift > 28 { fail .Bad }
+        let b: u8 = block[at]
+        at += 1
+        n += (b & 0x7f).to_u64() << shift
+        if b & 0x80 == 0 { break }
+        shift += 7
+    }
+    n
+}
+
+/// Writes the Huffman code of `text` into `out`, with the padding of ones RFC 7541 asks for.
+priv fn huffman_encode(mut out: std.bytes.Bytes, text: [u8]) {
+    let bits: u64 = 0
+    let held: u64 = 0
+    for i in 0..text.len {
+        let s: u64 = text[i].to_u64()
+        held = (held << HUFF_CODE_LENGTH[s].to_u64()) | HUFF_CODE[s].to_u64()
+        bits += HUFF_CODE_LENGTH[s].to_u64()
+        while bits >= 8 { out.push_byte((held >> (bits - 8)).to_u8()); bits -= 8 }
+    }
+    if bits > 0 { out.push_byte(((held << (8 - bits)) | ((1u64 << (8 - bits)) - 1)).to_u8()) }
+}
+
+/// How many bytes `text` takes as a Huffman code.
+priv fn huffman_len(text: [u8]) -> u64 {
+    let bits: u64 = 0
+    for i in 0..text.len { bits += HUFF_CODE_LENGTH[text[i].to_u64()].to_u64() }
+    (bits + 7) / 8
+}
+
+/// Decodes the Huffman code in `block[from..to]` onto the end of `out`.
+priv fn huffman_decode(mut out: std.bytes.Bytes, block: [u8], from: u64, to: u64) fails { Hpacked } {
+    let code: u64 = 0
+    let length: u64 = 0
+    let ones: u64 = 0
+    for i in from..to {
+        let byte: u8 = block[i]
+        for bit in 0..8u64 {
+            let one: u64 = ((byte >> (7 - bit).to_u8()) & 1).to_u64()
+            code = (code << 1) | one
+            length += 1
+            ones = if one == 1 { ones + 1 } else { 0 }
+            // The code of one length is the first of it plus how far along it is.
+            let k: u64 = 0
+            while k < HUFF_LENGTHS.len && HUFF_LENGTHS[k].to_u64() < length { k += 1 }
+            if k >= HUFF_LENGTHS.len || HUFF_LENGTHS[k].to_u64() != length { continue }
+            let first: u64 = HUFF_FIRST_CODE[k].to_u64()
+            if code < first || code - first >= HUFF_COUNT[k].to_u64() { continue }
+            let symbol: u16 = HUFF_SYMBOL[HUFF_FIRST_SYMBOL[k].to_u64() + (code - first)]
+            // 256 is the end-of-string, which a field value may not carry.
+            if symbol > 255 { fail .Bad }
+            out.push_byte(symbol.to_u8())
+            code = 0
+            length = 0
+            ones = 0
+        }
+    }
+    // What is left must be the padding: fewer than 8 bits, all of them ones.
+    if length >= 8 || length != ones { fail .Bad }
+}
+
+/// Reads the string at `at` onto the end of `out`; `at` ends past it.
+priv fn hpack_string(block: [u8], mut at: u64, mut out: std.bytes.Bytes) fails { Hpacked } {
+    if at >= block.len { fail .Bad }
+    let huffman: bool = block[at] & 0x80 != 0
+    let n: u64 = hpack_int(block, mut at, 7)?
+    if n > block.len - at { fail .Bad }
+    if huffman { huffman_decode(mut out, block, at, at + n)? } else { out.push_bytes(block[at..at + n]) }
+    at += n
+}
+
+/// The name and value of the static or dynamic entry `index`.
+priv fn field_at(h: FieldTable, index: u64, mut name: std.bytes.Bytes, mut value: std.bytes.Bytes)
+    fails { Hpacked } {
+    if index == 0 { fail .Bad }
+    if index <= 61 {
+        name.push_str(STATIC_NAME[index - 1])
+        value.push_str(STATIC_VALUE[index - 1])
+        return
+    }
+    let back: u64 = index - 62
+    if back >= h.names.len() { fail .Bad }
+    let slot: u64 = h.names.len() - 1 - back
+    name.push_str(h.names[slot])
+    value.push_str(h.values[slot])
+}
+
+/// Adds an entry, dropping the oldest ones the table no longer has room for.
+priv fn field_add(mut h: FieldTable, name: [u8], value: [u8]) {
+    let size: u64 = name.len + value.len + 32
+    h.names.push(std.text.from_utf8_lossy(name))
+    h.values.push(std.text.from_utf8_lossy(value))
+    h.bytes += size
+    field_evict(mut h)
+}
+
+priv fn field_evict(mut h: FieldTable) {
+    while h.bytes > h.max && !h.names.is_empty() {
+        let name: str = try { h.names.remove(0)? } catch { _ => return }
+        let value: str = try { h.values.remove(0)? } catch { _ => return }
+        h.bytes -= name.len() + value.len() + 32
+    }
+}

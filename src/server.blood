@@ -86,6 +86,8 @@ priv struct Conn {
     /// It upgraded to WebSocket, and its messages go to route `ws_route`.
     ws: bool = false,
     ws_route: u64 = 0,
+    /// Its HTTP/2 state in `Worker.h2s`, from 1, or 0 for an HTTP/1.1 connection.
+    h2: u32 = 0,
 }
 
 priv fn new_conn(fd: i32, ssl: u64, now: i64) -> Conn {
@@ -119,6 +121,9 @@ priv struct Worker<S> {
     ring: u64,
     /// Empty buffers for the next sends on the ring.
     spare: Vec<std.bytes.Bytes>,
+    /// The HTTP/2 state of the connections that have any; `Conn.h2` names one, from 1.
+    h2s: Vec<H2>,
+    h2_free: Vec<u32>,
 }
 
 priv fn Worker.drop_conn<S>(mut w: Worker<S>, id: u64, clean: bool) needs { Native } {
@@ -126,12 +131,29 @@ priv fn Worker.drop_conn<S>(mut w: Worker<S>, id: u64, clean: bool) needs { Nati
     if fd < 0 { return }
     if w.conns[id].on_ring { ring_drop(mut w, id); return }
     unpark(mut w, id)
+    free_h2(mut w, id)
     if w.conns[id].ssl != 0 { Native.tls_close(w.conns[id].ssl, clean) }
     let queued: bool = w.conns[id].queued
     w.conns[id] = new_conn(-1, 0, 0)
     // A slot still in `again` is reused only after that list has let go of it.
     if queued { w.conns[id].queued = true } else { w.free.push(id.to_u32()) }
     Native.close(fd)
+}
+
+/// A free slot for a connection that has just become HTTP/2, named from 1.
+priv fn take_h2<S>(mut w: Worker<S>) -> u32 {
+    let slot: u32 = (try w.h2_free.pop()).ok() ?? w.h2s.len().to_u32()
+    if slot.to_u64() == w.h2s.len() { w.h2s.push(h2_new()) }
+    slot + 1
+}
+
+/// Gives back the HTTP/2 state of a connection that is closing, with its buffers emptied.
+priv fn free_h2<S>(mut w: Worker<S>, id: u64) {
+    if w.conns[id].h2 == 0 { return }
+    let slot: u64 = (w.conns[id].h2 - 1).to_u64()
+    w.h2s[slot] = h2_new()
+    w.h2_free.push(slot.to_u32())
+    w.conns[id].h2 = 0
 }
 
 /// Puts a connection in a free slot.
@@ -201,9 +223,13 @@ priv fn Worker.flush<S>(mut w: Worker<S>, id: u64) -> bool needs { Native } {
 priv fn digest<S>(mut w: Worker<S>, id: u64, have: u64, own: bool) needs { Native } {
     w.c.ws = w.conns[id].ws
     w.c.ws_route = w.conns[id].ws_route
+    w.c.h2_on = w.conns[id].h2 != 0
+    if w.c.h2_on { std.mem.swap(mut w.c.h2, mut w.h2s[(w.conns[id].h2 - 1).to_u64()]) }
     let fed: Fed = feed(mut w.c, have, w.max_body)
     w.conns[id].ws = w.c.ws
     w.conns[id].ws_route = w.c.ws_route
+    if w.c.h2_on && w.conns[id].h2 == 0 { w.conns[id].h2 = take_h2(mut w) }
+    if w.conns[id].h2 != 0 { std.mem.swap(mut w.c.h2, mut w.h2s[(w.conns[id].h2 - 1).to_u64()]) }
     w.conns[id].paused = fed.after is .Paused
     if fed.after is .Close { w.conns[id].closing = true }
     let left: u64 = have - fed.used
@@ -340,7 +366,7 @@ priv fn work<S>(move c: Ctx<S>, on: Listeners, o: Options) needs { Native } {
     let w: Worker<S> = Worker {
         c, ep, on, conns: [], free: [], again: [],
         parked: [], parked_free: [], timers: [], us: Native.now_us(), now: Native.now_us() / 1000, second: 0, max_body: o.max_body,
-        accepting: true, ring, spare: [],
+        accepting: true, ring, spare: [], h2s: [], h2_free: [],
     }
     w.c.rx = std.bytes.Bytes.zeroed(RECV_BYTES)
     // io_uring wants blocking listeners, and a respawned worker may differ from the last one.

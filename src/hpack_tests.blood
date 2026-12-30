@@ -1,0 +1,73 @@
+namespace akhal
+
+priv fn round(text: str) -> str fails { Hpacked } {
+    let coded: std.bytes.Bytes = std.bytes.Bytes.new()
+    huffman_encode(mut coded, text)
+    assert coded.len() == huffman_len(text)
+    let back: std.bytes.Bytes = std.bytes.Bytes.new()
+    huffman_decode(mut back, coded.view_range(0, coded.len()), 0, coded.len())?
+    std.text.from_utf8_lossy(back.view_range(0, back.len()))
+}
+
+test "the Huffman code of RFC 7541 goes there and back" {
+    // The examples of appendix C.4, with the lengths the RFC gives.
+    let coded: std.bytes.Bytes = std.bytes.Bytes.new()
+    huffman_encode(mut coded, "www.example.com")
+    assert coded.len() == 12
+    assert coded.view_range(0, 3) == [0xf1u8, 0xe3, 0xc2]
+    let other: std.bytes.Bytes = std.bytes.Bytes.new()
+    huffman_encode(mut other, "no-cache")
+    assert other.len() == 6
+    assert other.view_range(0, 6) == [0xa8u8, 0xeb, 0x10, 0x64, 0x9c, 0xbf]
+    for text in ["", "a", "hello", "www.example.com", "/json/50?m=6", "Mon, 29 Dec 2026 10:00:00 GMT",
+                 "abcdefghijklmnopqrstuvwxyz0123456789"] {
+        assert round(text)? == text
+    }
+}
+
+test "every byte survives the Huffman code" {
+    let all: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0..256u64 { all.push_byte(i.to_u8()) }
+    let coded: std.bytes.Bytes = std.bytes.Bytes.new()
+    huffman_encode(mut coded, all.view_range(0, 256))
+    let back: std.bytes.Bytes = std.bytes.Bytes.new()
+    huffman_decode(mut back, coded.view_range(0, coded.len()), 0, coded.len())?
+    assert back.view_range(0, back.len()) == all.view_range(0, 256)
+}
+
+test "integers follow RFC 7541's examples" {
+    let at: u64 = 0
+    assert hpack_int([0x0au8], mut at, 5)? == 10 && at == 1
+    at = 0
+    assert hpack_int([0x1fu8, 0x9a, 0x0a], mut at, 5)? == 1337 && at == 3
+    at = 0
+    assert hpack_int([0x2au8], mut at, 8)? == 42 && at == 1
+}
+
+test "a field block of RFC 7541's appendix C.3 is decoded" {
+    let h: FieldTable = field_table()
+    // The first request of C.3: indexed method, scheme and path, then a literal authority.
+    let block: [u8] = [0x82u8, 0x86, 0x84, 0x41, 0x0f, 'w', 'w', 'w', '.', 'e', 'x', 'a', 'm',
+                       'p', 'l', 'e', '.', 'c', 'o', 'm']
+    let name: std.bytes.Bytes = std.bytes.Bytes.new()
+    let value: std.bytes.Bytes = std.bytes.Bytes.new()
+    field_at(h, 2, mut name, mut value)?
+    assert std.text.from_utf8_lossy(value.view_range(0, value.len())) == "GET"
+    name.clear()
+    value.clear()
+    field_at(h, 4, mut name, mut value)?
+    assert std.text.from_utf8_lossy(name.view_range(0, name.len())) == ":path"
+    assert std.text.from_utf8_lossy(value.view_range(0, value.len())) == "/"
+    let at: u64 = 3
+    assert hpack_int(block, mut at, 6)? == 1
+    value.clear()
+    hpack_string(block, mut at, mut value)?
+    assert std.text.from_utf8_lossy(value.view_range(0, value.len())) == "www.example.com"
+    assert at == block.len
+    field_add(mut h, ":authority", "www.example.com")
+    assert h.bytes == 57
+    name.clear()
+    value.clear()
+    field_at(h, 62, mut name, mut value)?
+    assert std.text.from_utf8_lossy(value.view_range(0, value.len())) == "www.example.com"
+}

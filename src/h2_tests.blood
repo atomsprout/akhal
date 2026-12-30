@@ -1,0 +1,208 @@
+namespace akhal
+
+priv fn sum2(mut c: Ctx<u64>) {
+    let a: i64 = c.query_i64("a") ?? 0
+    let b: i64 = c.query_i64("b") ?? 0
+    c.text(200, "${a + b}")
+}
+
+priv fn seen(mut c: Ctx<u64>) { c.text(200, c.header("x-mark") ?? "none") }
+
+priv fn back(mut c: Ctx<u64>) {
+    let body: std.bytes.Bytes = std.bytes.Bytes.new()
+    body.push_bytes(c.body())
+    c.bytes(200, "application/octet-stream", body.view_range(0, body.len()))
+}
+
+priv fn h2_app() -> Ctx<u64> fails { http.RouteConflict } {
+    let r: Routes<u64> = routes()
+    r.get("/baseline2", sum2)
+    r.get("/mark", seen)
+    r.post("/echo", back)
+    build(0u64, r)?
+}
+
+/// The bytes of one frame.
+priv fn a_frame(kind: u8, flags: u8, id: u32, load: [u8]) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    frame(mut out, load.len, kind, flags, id)
+    out.push_bytes(load)
+    out
+}
+
+/// A field block of literal fields that are not indexed, with the names spelled out.
+priv fn a_block(fields: Vec<Vec<str>>) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for f in fields {
+        out.push_byte(0)
+        put_string(mut out, f[0])
+        put_string(mut out, f[1])
+    }
+    out
+}
+
+priv fn get_block(path: str) -> std.bytes.Bytes {
+    a_block([[":method", "GET"], [":scheme", "http"], [":authority", "a"], [":path", path.clone()]])
+}
+
+/// Feeds `wire` as it would arrive, and returns what would be sent back.
+priv fn on_h2(mut c: Ctx<u64>, wire: [u8]) -> std.bytes.Bytes needs { Native } {
+    c.rx.clear()
+    c.rx.push_bytes(wire)
+    c.out.clear()
+    let _fed: Fed = feed(mut c, c.rx.len(), MAX_BODY)
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_bytes(c.out.view_range(0, c.out.len()))
+    out
+}
+
+/// The frames in `bytes`, each as its kind, flags, stream and payload.
+priv fn frames_of(bytes: [u8]) -> Vec<Vec<u64>> {
+    let out: Vec<Vec<u64>> = []
+    let at: u64 = 0
+    while at + 9 <= bytes.len {
+        let len: u64 = (bytes[at].to_u64() << 16) | (bytes[at + 1].to_u64() << 8) | bytes[at + 2].to_u64()
+        out.push([bytes[at + 3].to_u64(), bytes[at + 4].to_u64(), read_u32(bytes, at + 5).to_u64(), len, at + 9])
+        at += 9 + len
+    }
+    out
+}
+
+/// The payload of the first frame of `kind`, as text.
+priv fn load_of(bytes: [u8], kind: u64) -> str {
+    for f in frames_of(bytes) {
+        if f[0] == kind { return std.text.from_utf8_lossy(bytes[f[4]..f[4] + f[3]]) }
+    }
+    ""
+}
+
+/// Where the payload of the first frame of `kind` lies: its start and its end.
+priv fn load_at(bytes: [u8], kind: u64) -> Vec<u64> {
+    for f in frames_of(bytes) { if f[0] == kind { return [f[4], f[4] + f[3]] } }
+    [0, 0]
+}
+
+priv fn start(path: str) -> std.bytes.Bytes {
+    let wire: std.bytes.Bytes = std.bytes.Bytes.new()
+    wire.push_str(H2_PREFACE)
+    let settings: std.bytes.Bytes = a_frame(H2_SETTINGS, 0, 0, "")
+    wire.push_bytes(settings.view_range(0, settings.len()))
+    let block: std.bytes.Bytes = get_block(path)
+    let headers: std.bytes.Bytes = a_frame(H2_HEADERS, END_HEADERS | END_STREAM, 1, block.view_range(0, block.len()))
+    wire.push_bytes(headers.view_range(0, headers.len()))
+    wire
+}
+
+test "a request over HTTP/2 is answered on its stream" {
+    provide { Native } {
+        let c: Ctx<u64> = h2_app()?
+        let wire: std.bytes.Bytes = start("/baseline2?a=13&b=42")
+        let out: std.bytes.Bytes = on_h2(mut c, wire.view_range(0, wire.len()))
+        let bytes: [u8] = out.view_range(0, out.len())
+        let kinds: Vec<Vec<u64>> = frames_of(bytes)
+        // Our settings, the ack of theirs, the headers and the body.
+        assert kinds[0][0] == H2_SETTINGS.to_u64() && kinds[0][2] == 0
+        assert kinds[1][0] == H2_SETTINGS.to_u64() && kinds[1][1] == ACK.to_u64()
+        assert kinds[2][0] == H2_HEADERS.to_u64() && kinds[2][2] == 1
+        assert kinds[2][1] == END_HEADERS.to_u64()
+        assert kinds[3][0] == H2_DATA.to_u64() && kinds[3][2] == 1
+        assert kinds[3][1] == END_STREAM.to_u64()
+        assert load_of(bytes, H2_DATA.to_u64()) == "55"
+        assert c.h2_on
+    }
+}
+
+test "the answer says 200 with the static table's own byte" {
+    provide { Native } {
+        let c: Ctx<u64> = h2_app()?
+        let wire: std.bytes.Bytes = start("/baseline2?a=1&b=1")
+        let out: std.bytes.Bytes = on_h2(mut c, wire.view_range(0, wire.len()))
+        let bytes: [u8] = out.view_range(0, out.len())
+        let span: Vec<u64> = load_at(bytes, H2_HEADERS.to_u64())
+        let block: [u8] = bytes[span[0]..span[1]]
+        // 0x88 is the static table's `:status: 200`, and the fields follow it as literals.
+        assert block.len > 1 && block[0] == 0x88
+        // Every field after it is a literal that is not indexed, so its first byte is below 0x40.
+        assert block[1] < 0x40
+    }
+}
+
+test "several streams are answered, each on its own" {
+    provide { Native } {
+        let c: Ctx<u64> = h2_app()?
+        let wire: std.bytes.Bytes = std.bytes.Bytes.new()
+        wire.push_str(H2_PREFACE)
+        for id in [1u32, 3, 5] {
+            let block: std.bytes.Bytes = get_block("/baseline2?a=$id&b=1")
+            let h: std.bytes.Bytes = a_frame(H2_HEADERS, END_HEADERS | END_STREAM, id, block.view_range(0, block.len()))
+            wire.push_bytes(h.view_range(0, h.len()))
+        }
+        let out: std.bytes.Bytes = on_h2(mut c, wire.view_range(0, wire.len()))
+        let bytes: [u8] = out.view_range(0, out.len())
+        let bodies: Vec<str> = []
+        for f in frames_of(bytes) {
+            if f[0] == H2_DATA.to_u64() { bodies.push("${f[2]}=${std.text.from_utf8_lossy(bytes[f[4]..f[4] + f[3]])}") }
+        }
+        assert bodies == ["1=2", "3=4", "5=6"]
+    }
+}
+
+test "a body comes in DATA frames and the window is given back" {
+    provide { Native } {
+        let c: Ctx<u64> = h2_app()?
+        let wire: std.bytes.Bytes = std.bytes.Bytes.new()
+        wire.push_str(H2_PREFACE)
+        let block: std.bytes.Bytes = a_block([[":method", "POST"], [":scheme", "http"],
+                                              [":authority", "a"], [":path", "/echo"]])
+        let h: std.bytes.Bytes = a_frame(H2_HEADERS, END_HEADERS, 1, block.view_range(0, block.len()))
+        wire.push_bytes(h.view_range(0, h.len()))
+        for part in ["hello ", "there"] {
+            let d: std.bytes.Bytes = a_frame(H2_DATA, if part == "there" { END_STREAM } else { 0 }, 1, part)
+            wire.push_bytes(d.view_range(0, d.len()))
+        }
+        let out: std.bytes.Bytes = on_h2(mut c, wire.view_range(0, wire.len()))
+        let bytes: [u8] = out.view_range(0, out.len())
+        assert load_of(bytes, H2_DATA.to_u64()) == "hello there"
+        let given: u64 = 0
+        for f in frames_of(bytes) { if f[0] == H2_WINDOW.to_u64() { given += read_u32(bytes, f[4]).to_u64() } }
+        assert given == 22
+    }
+}
+
+test "a ping is answered and a field the client may not send is refused" {
+    provide { Native } {
+        let c: Ctx<u64> = h2_app()?
+        let wire: std.bytes.Bytes = std.bytes.Bytes.new()
+        wire.push_str(H2_PREFACE)
+        let p: std.bytes.Bytes = a_frame(H2_PING, 0, 0, "12345678")
+        wire.push_bytes(p.view_range(0, p.len()))
+        let out: std.bytes.Bytes = on_h2(mut c, wire.view_range(0, wire.len()))
+        assert load_of(out.view_range(0, out.len()), H2_PING.to_u64()) == "12345678"
+
+        let d: Ctx<u64> = h2_app()?
+        let bad: std.bytes.Bytes = std.bytes.Bytes.new()
+        bad.push_str(H2_PREFACE)
+        let block: std.bytes.Bytes = a_block([[":method", "GET"], [":scheme", "http"],
+                                              [":authority", "a"], [":path", "/mark"],
+                                              ["connection", "keep-alive"]])
+        let h: std.bytes.Bytes = a_frame(H2_HEADERS, END_HEADERS | END_STREAM, 1, block.view_range(0, block.len()))
+        bad.push_bytes(h.view_range(0, h.len()))
+        let answer: std.bytes.Bytes = on_h2(mut d, bad.view_range(0, bad.len()))
+        let kinds: Vec<Vec<u64>> = frames_of(answer.view_range(0, answer.len()))
+        assert kinds[kinds.len() - 1][0] == H2_GOAWAY.to_u64()
+    }
+}
+
+test "a request split across reads waits for the rest" {
+    provide { Native } {
+        let c: Ctx<u64> = h2_app()?
+        let wire: std.bytes.Bytes = start("/baseline2?a=2&b=3")
+        for cut in [5u64, 24, 33, wire.len() - 1] {
+            let d: Ctx<u64> = h2_app()?
+            let part: std.bytes.Bytes = on_h2(mut d, wire.view_range(0, cut))
+            assert load_of(part.view_range(0, part.len()), H2_DATA.to_u64()) == ""
+        }
+        let out: std.bytes.Bytes = on_h2(mut c, wire.view_range(0, wire.len()))
+        assert load_of(out.view_range(0, out.len()), H2_DATA.to_u64()) == "5"
+    }
+}

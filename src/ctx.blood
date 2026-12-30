@@ -62,6 +62,11 @@ pub struct Ctx<S> {
     priv msg_from: u64,
     priv msg_to: u64,
     priv msg_joined: bool,
+    /// The HTTP/2 state of the connection being served, swapped in with it; the stream the
+    /// request came in on, or 0 when HTTP/1.1 carried it.
+    priv h2: H2,
+    priv h2_on: bool,
+    priv h2_stream: u32,
 }
 
 /// Runs the next middleware or the handler. Code after `c.next()` runs once the response has been

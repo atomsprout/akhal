@@ -1,0 +1,582 @@
+/// HTTP/2 (RFC 9113) over the same connections and event loop as HTTP/1.1. A request is turned
+/// into the HTTP/1.1 head it stands for and answered by the same code, so routing, parameters and
+/// middleware behave the same whichever version carried the request.
+namespace akhal
+
+/// What a client sends first on an HTTP/2 connection, before any frame.
+priv const H2_PREFACE: str = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+
+priv const H2_DATA: u8 = 0x0
+priv const H2_HEADERS: u8 = 0x1
+priv const H2_PRIORITY: u8 = 0x2
+priv const H2_RST: u8 = 0x3
+priv const H2_SETTINGS: u8 = 0x4
+priv const H2_PUSH: u8 = 0x5
+priv const H2_PING: u8 = 0x6
+priv const H2_GOAWAY: u8 = 0x7
+priv const H2_WINDOW: u8 = 0x8
+priv const H2_CONTINUATION: u8 = 0x9
+
+priv const END_STREAM: u8 = 0x1
+priv const ACK: u8 = 0x1
+priv const END_HEADERS: u8 = 0x4
+priv const PADDED: u8 = 0x8
+priv const PRIORITY_FLAG: u8 = 0x20
+
+priv const NO_ERROR: u32 = 0
+priv const PROTOCOL_ERROR: u32 = 1
+priv const INTERNAL_ERROR: u32 = 2
+priv const FLOW_ERROR: u32 = 3
+priv const STREAM_CLOSED: u32 = 5
+priv const FRAME_SIZE_ERROR: u32 = 6
+priv const COMPRESSION_ERROR: u32 = 9
+
+/// The largest frame we take, which is also the largest we send. RFC 9113's own smallest.
+priv const FRAME_BYTES: u64 = 16_384
+/// The flow control window a connection and each stream start with, from RFC 9113.
+priv const WINDOW_BYTES: i64 = 65_535
+/// Streams one connection may have in flight.
+priv const MAX_STREAMS: u64 = 256
+
+/// One stream's request, until the whole of it has arrived.
+priv struct Stream {
+    id: u32,
+    /// The request line and the fields, as HTTP/1.1 writes them, without the empty line.
+    head: std.bytes.Bytes,
+    body: std.bytes.Bytes,
+    /// A `content-length` the client sent, or `NO_LENGTH`.
+    length: u64,
+    /// What we may still send on it.
+    window: i64,
+    /// The answer is built but not all of it is sent.
+    owing: bool,
+    at: u64,
+    answer: std.bytes.Bytes,
+}
+
+priv const NO_LENGTH: u64 = 0xffff_ffff_ffff_ffff
+
+/// One connection's HTTP/2 state. A worker keeps these apart from the connections, so an
+/// HTTP/1.1 connection carries no more than the index of the one it does not have.
+priv struct H2 {
+    fields: FieldTable,
+    streams: Vec<Stream>,
+    /// The largest frame and the window the peer's SETTINGS allow.
+    frame_max: u64 = FRAME_BYTES,
+    window_init: i64 = WINDOW_BYTES,
+    /// What we may still send on the connection.
+    window: i64 = WINDOW_BYTES,
+    /// A header block is read whole, across its CONTINUATION frames.
+    block: std.bytes.Bytes,
+    block_stream: u32 = 0,
+    block_ends: bool = false,
+    /// The highest stream the client has opened.
+    last: u32 = 0,
+    /// Our own SETTINGS are out.
+    greeted: bool = false,
+    /// Scratch, so a request allocates nothing once these have grown.
+    name: std.bytes.Bytes,
+    value: std.bytes.Bytes,
+    req: std.bytes.Bytes,
+}
+
+priv fn h2_new() -> H2 {
+    H2 {
+        fields: field_table(), streams: [], block: std.bytes.Bytes.new(),
+        name: std.bytes.Bytes.new(), value: std.bytes.Bytes.new(), req: std.bytes.Bytes.new(),
+    }
+}
+
+// ---- writing frames
+
+priv fn frame(mut out: std.bytes.Bytes, len: u64, kind: u8, flags: u8, id: u32) {
+    out.push_byte((len >> 16).to_u8())
+    out.push_byte((len >> 8).to_u8())
+    out.push_byte(len.to_u8())
+    out.push_byte(kind)
+    out.push_byte(flags)
+    push_u32(mut out, id)
+}
+
+priv fn push_u32(mut out: std.bytes.Bytes, n: u32) {
+    out.push_byte((n >> 24).to_u8())
+    out.push_byte((n >> 16).to_u8())
+    out.push_byte((n >> 8).to_u8())
+    out.push_byte(n.to_u8())
+}
+
+priv fn read_u32(bytes: [u8], at: u64) -> u32 {
+    (bytes[at].to_u32() << 24) | (bytes[at + 1].to_u32() << 16)
+        | (bytes[at + 2].to_u32() << 8) | bytes[at + 3].to_u32()
+}
+
+/// Our SETTINGS, sent before anything else: no push, and the frame size we take.
+priv fn h2_greet(mut out: std.bytes.Bytes) {
+    frame(mut out, 12, H2_SETTINGS, 0, 0)
+    out.push_byte(0); out.push_byte(2); push_u32(mut out, 0)
+    out.push_byte(0); out.push_byte(5); push_u32(mut out, FRAME_BYTES.to_u32())
+}
+
+priv fn h2_goaway(mut out: std.bytes.Bytes, last: u32, code: u32) {
+    frame(mut out, 8, H2_GOAWAY, 0, 0)
+    push_u32(mut out, last)
+    push_u32(mut out, code)
+}
+
+priv fn h2_rst(mut out: std.bytes.Bytes, id: u32, code: u32) {
+    frame(mut out, 4, H2_RST, 0, id)
+    push_u32(mut out, code)
+}
+
+priv fn h2_window(mut out: std.bytes.Bytes, id: u32, n: u32) {
+    if n == 0 { return }
+    frame(mut out, 4, H2_WINDOW, 0, id)
+    push_u32(mut out, n)
+}
+
+// ---- the request: a field block read as the HTTP/1.1 head it stands for
+
+/// Where in `streams` the stream `id` is, opening it if it is new. `MAX_STREAMS` is the most one
+/// connection may have at once.
+priv fn h2_stream_slot(mut h: H2, id: u32) -> u64 {
+    for i in 0..h.streams.len() { if h.streams[i].id == id { return i } }
+    if h.streams.len() >= MAX_STREAMS { return MAX_STREAMS }
+    h.streams.push(Stream {
+        id, head: std.bytes.Bytes.new(), body: std.bytes.Bytes.new(), length: NO_LENGTH,
+        window: h.window_init, owing: false, at: 0, answer: std.bytes.Bytes.new(),
+    })
+    h.streams.len() - 1
+}
+
+priv fn h2_drop_stream(mut h: H2, id: u32) {
+    for i in 0..h.streams.len() {
+        if h.streams[i].id == id { let _ = try { h.streams.swap_remove(i)? }; return }
+    }
+}
+
+/// True when `bytes` spell out `text`.
+priv fn same(bytes: [u8], text: str) -> bool {
+    let want: [u8] = text
+    if bytes.len != want.len { return false }
+    for i in 0..bytes.len { if bytes[i] != want[i] { return false } }
+    true
+}
+
+/// True for the fields RFC 9113 says a request may not carry.
+priv fn h2_forbidden(name: [u8]) -> bool {
+    same(name, "connection") || same(name, "keep-alive") || same(name, "proxy-connection")
+        || same(name, "transfer-encoding") || same(name, "upgrade")
+}
+
+/// Reads the whole field block into the stream's head, as an HTTP/1.1 request line and fields.
+/// The pseudo-fields come first, so the line is written once they have all been read.
+priv fn h2_block(mut h: H2, slot: u64) fails { Hpacked } {
+    let block: [u8] = h.block.view_range(0, h.block.len())
+    let at: u64 = 0
+    let method: std.bytes.Bytes = std.bytes.Bytes.new()
+    let path: std.bytes.Bytes = std.bytes.Bytes.new()
+    let authority: std.bytes.Bytes = std.bytes.Bytes.new()
+    let fields: std.bytes.Bytes = std.bytes.Bytes.new()
+    let ordinary: bool = false
+    while at < block.len {
+        let first: u8 = block[at]
+        h.name.clear()
+        h.value.clear()
+        if first & 0x80 != 0 {
+            let index: u64 = hpack_int(block, mut at, 7)?
+            field_at(h.fields, index, mut h.name, mut h.value)?
+        } else if first & 0x40 != 0 {
+            let index: u64 = hpack_int(block, mut at, 6)?
+            if index == 0 { hpack_string(block, mut at, mut h.name)? }
+            else { field_at(h.fields, index, mut h.name, mut h.value)?; h.value.clear() }
+            hpack_string(block, mut at, mut h.value)?
+            field_add(mut h.fields, h.name.view_range(0, h.name.len()), h.value.view_range(0, h.value.len()))
+        } else if first & 0x20 != 0 {
+            let size: u64 = hpack_int(block, mut at, 5)?
+            if size > h.fields.limit { fail .Bad }
+            h.fields.max = size
+            field_evict(mut h.fields)
+            continue
+        } else {
+            let index: u64 = hpack_int(block, mut at, 4)?
+            if index == 0 { hpack_string(block, mut at, mut h.name)? }
+            else { field_at(h.fields, index, mut h.name, mut h.value)?; h.value.clear() }
+            hpack_string(block, mut at, mut h.value)?
+        }
+        let name: [u8] = h.name.view_range(0, h.name.len())
+        let value: [u8] = h.value.view_range(0, h.value.len())
+        if name.len == 0 { fail .Bad }
+        if name[0] == ':' {
+            // Every pseudo-field comes before the ordinary ones, and none may repeat.
+            if ordinary { fail .Bad }
+            if same(name, ":method") { if !method.is_empty() { fail .Bad }; method.push_bytes(value) }
+            else if same(name, ":path") { if !path.is_empty() { fail .Bad }; path.push_bytes(value) }
+            else if same(name, ":authority") { if !authority.is_empty() { fail .Bad }; authority.push_bytes(value) }
+            else if same(name, ":scheme") {} else { fail .Bad }
+            continue
+        }
+        ordinary = true
+        // A field name arrives lowercase; anything else is an error, not a field.
+        for i in 0..name.len { if name[i] >= 'A' && name[i] <= 'Z' { fail .Bad } }
+        if h2_forbidden(name) { fail .Bad }
+        if same(name, "content-length") {
+            h.streams[slot].length = std.num.parse_u64(std.text.from_utf8_lossy(value)) ?? NO_LENGTH
+        }
+        fields.push_bytes(name)
+        fields.push_str(": ")
+        fields.push_bytes(value)
+        fields.push_str("\r\n")
+    }
+    if method.is_empty() || path.is_empty() { fail .Bad }
+    let head: std.bytes.Bytes = std.bytes.Bytes.new()
+    head.push_bytes(method.view_range(0, method.len()))
+    head.push_byte(' ')
+    head.push_bytes(path.view_range(0, path.len()))
+    head.push_str(" HTTP/1.1\r\nHost: ")
+    head.push_bytes(authority.view_range(0, authority.len()))
+    head.push_str("\r\n")
+    head.push_bytes(fields.view_range(0, fields.len()))
+    h.streams[slot].head = move head
+}
+
+// ---- the answer: the fields HPACK encodes, then the body in DATA frames
+
+/// The static table's index for a status that has one.
+priv fn status_index(code: u16) -> u64 {
+    if code == 200 { 8 } else if code == 204 { 9 } else if code == 206 { 10 }
+    else if code == 304 { 11 } else if code == 400 { 12 } else if code == 404 { 13 }
+    else if code == 500 { 14 } else { 0 }
+}
+
+/// Writes a field whose name the static table holds at `index`, with its value spelled out.
+priv fn put_field(mut out: std.bytes.Bytes, index: u64, value: [u8]) {
+    // A literal that is not indexed, so our own table stays empty and costs nothing.
+    if index < 15 {
+        out.push_byte(index.to_u8())
+    } else {
+        out.push_byte(0x0f)
+        let left: u64 = index - 15
+        while left >= 128 { out.push_byte(((left & 0x7f) | 0x80).to_u8()); left = left >> 7 }
+        out.push_byte(left.to_u8())
+    }
+    put_string(mut out, value)
+}
+
+priv fn put_string(mut out: std.bytes.Bytes, text: [u8]) {
+    let coded: u64 = huffman_len(text)
+    if coded < text.len {
+        put_length(mut out, coded, 0x80)
+        huffman_encode(mut out, text)
+    } else {
+        put_length(mut out, text.len, 0)
+        out.push_bytes(text)
+    }
+}
+
+priv fn put_length(mut out: std.bytes.Bytes, n: u64, top: u8) {
+    if n < 127 { out.push_byte(n.to_u8() | top); return }
+    out.push_byte(0x7f | top)
+    let left: u64 = n - 127
+    while left >= 128 { out.push_byte(((left & 0x7f) | 0x80).to_u8()); left = left >> 7 }
+    out.push_byte(left.to_u8())
+}
+
+/// Encodes the answer the handler built into a HEADERS frame, and puts the body where the flow
+/// control windows let it go.
+priv fn h2_answer<S>(mut c: Ctx<S>, id: u32) needs { Native } {
+    let slot: u64 = h2_stream_slot(mut c.h2, id)
+    if slot >= MAX_STREAMS { return }
+    let fields: std.bytes.Bytes = std.bytes.Bytes.new()
+    let index: u64 = status_index(c.code)
+    if index != 0 {
+        fields.push_byte((0x80 | index).to_u8())
+    } else {
+        let digits: std.bytes.Bytes = std.bytes.Bytes.new()
+        digits.push_u64(c.code.to_u64())
+        put_field(mut fields, 8, digits.view_range(0, digits.len()))
+    }
+    let bare: bool = c.code == 204 || c.code == 304
+    if !bare {
+        if !c.kind.is_empty() { put_field(mut fields, 31, c.kind) }
+        let length: std.bytes.Bytes = std.bytes.Bytes.new()
+        length.push_u64(c.out_body.len())
+        put_field(mut fields, 28, length.view_range(0, length.len()))
+    }
+    // `date` is the one field Akhal always sends; the rest are the handler's own lines.
+    put_field(mut fields, 33, c.date[6..c.date.len - 2])
+    put_lines(mut fields, c.fields.view_range(0, c.fields.len()))
+    let empty: bool = bare || c.head.method is .Head || c.out_body.is_empty()
+    frame(mut c.out, fields.len(), H2_HEADERS, END_HEADERS | (if empty { END_STREAM } else { 0 }), id)
+    c.out.push_bytes(fields.view_range(0, fields.len()))
+    if empty { h2_drop_stream(mut c.h2, id); return }
+    c.h2.streams[slot].owing = true
+    c.h2.streams[slot].at = 0
+    c.h2.streams[slot].answer = std.mem.replace(mut c.out_body, std.bytes.Bytes.new())
+    h2_pump(mut c)
+}
+
+/// Encodes the handler's own header lines, which are written as HTTP/1.1 sends them.
+priv fn put_lines(mut out: std.bytes.Bytes, lines: [u8]) {
+    let at: u64 = 0
+    while at < lines.len {
+        let stop: u64 = at
+        while stop + 1 < lines.len && !(lines[stop] == '\r' && lines[stop + 1] == '\n') { stop += 1 }
+        let colon: u64 = at
+        while colon < stop && lines[colon] != ':' { colon += 1 }
+        if colon < stop {
+            let from: u64 = colon + 1
+            while from < stop && lines[from] == ' ' { from += 1 }
+            out.push_byte(0)
+            let lower: std.bytes.Bytes = std.bytes.Bytes.new()
+            for i in at..colon { lower.push_byte(if lines[i] >= 'A' && lines[i] <= 'Z' { lines[i] + 32 } else { lines[i] }) }
+            put_string(mut out, lower.view_range(0, lower.len()))
+            put_string(mut out, lines[from..stop])
+        }
+        at = stop + 2
+    }
+}
+
+/// Sends what the windows allow of every answer still owing.
+priv fn h2_pump<S>(mut c: Ctx<S>) {
+    let i: u64 = 0
+    while i < c.h2.streams.len() {
+        if !c.h2.streams[i].owing { i += 1; continue }
+        let id: u32 = c.h2.streams[i].id
+        loop {
+            let left: u64 = c.h2.streams[i].answer.len() - c.h2.streams[i].at
+            let room: i64 = std.num.min(c.h2.window, c.h2.streams[i].window)
+            if room <= 0 { break }
+            let n: u64 = std.num.min(std.num.min(left, room.to_u64()), c.h2.frame_max)
+            let last: bool = n == left
+            frame(mut c.out, n, H2_DATA, if last { END_STREAM } else { 0 }, id)
+            let from: u64 = c.h2.streams[i].at
+            c.out.push_bytes(c.h2.streams[i].answer.view_range(from, from + n))
+            c.h2.streams[i].at += n
+            c.h2.window -= n.to_i64()
+            c.h2.streams[i].window -= n.to_i64()
+            if last { break }
+        }
+        if c.h2.streams[i].at == c.h2.streams[i].answer.len() {
+            let _ = try { c.h2.streams.swap_remove(i)? }
+            continue
+        }
+        i += 1
+    }
+}
+
+// ---- the frames as they arrive
+
+/// Runs the request a stream has now received in full.
+priv fn h2_run<S>(mut c: Ctx<S>, slot: u64, max_body: u64) needs { Native } {
+    let id: u32 = c.h2.streams[slot].id
+    let body: u64 = c.h2.streams[slot].body.len()
+    if body > max_body {
+        h2_rst(mut c.out, id, INTERNAL_ERROR)
+        h2_drop_stream(mut c.h2, id)
+        return
+    }
+    c.h2.req.clear()
+    c.h2.req.push_bytes(c.h2.streams[slot].head.view_range(0, c.h2.streams[slot].head.len()))
+    if body > 0 && c.h2.streams[slot].length == NO_LENGTH {
+        c.h2.req.push_str("Content-Length: ")
+        c.h2.req.push_u64(body)
+        c.h2.req.push_str("\r\n")
+    }
+    c.h2.req.push_str("\r\n")
+    c.h2.req.push_bytes(c.h2.streams[slot].body.view_range(0, body))
+    let whole: u64 = c.h2.req.len()
+    std.mem.swap(mut c.rx, mut c.h2.req)
+    let scan: u64 = 0
+    match http.next_head(c.rx.view_range(0, whole), mut scan) {
+        .Whole { head, end } => {
+            c.base = 0
+            c.end = whole
+            c.body_from = end
+            c.body_to = whole
+            c.head = head
+            c.h2_stream = id
+            answer(mut c)
+            if c.then is .Some(_) {
+                // `answer` leaves a waiting handler for the server to come back to. A stream of
+                // its own does not hold the connection up, so the wait is not taken yet: the rest
+                // of the handler runs now.
+                while c.then is .Some(then) { c.then = .None; c.out_body.clear(); then(mut c) }
+                write_response(mut c)
+            }
+            c.h2_stream = 0
+        },
+        _ => h2_rst(mut c.out, id, PROTOCOL_ERROR),
+    }
+    std.mem.swap(mut c.rx, mut c.h2.req)
+}
+
+/// Reads the field block that has arrived in full, and runs the request if the client is done.
+priv fn h2_headers<S>(mut c: Ctx<S>, max_body: u64) -> bool needs { Native } {
+    let id: u32 = c.h2.block_stream
+    let slot: u64 = h2_stream_slot(mut c.h2, id)
+    if slot >= MAX_STREAMS { h2_rst(mut c.out, id, INTERNAL_ERROR); c.h2.block.clear(); return true }
+    let read: bool = try { h2_block(mut c.h2, slot)?; true } catch { _ => false }
+    c.h2.block.clear()
+    c.h2.block_stream = 0
+    if !read {
+        // A broken block leaves the table out of step, so the connection cannot go on.
+        h2_goaway(mut c.out, c.h2.last, COMPRESSION_ERROR)
+        return false
+    }
+    if c.h2.block_ends { h2_run(mut c, slot, max_body) }
+    true
+}
+
+/// Answers the frames in `c.rx[0..have]`, as `feed` does requests.
+priv fn feed_h2<S>(mut c: Ctx<S>, have: u64, max_body: u64) -> Fed needs { Native } {
+    let at: u64 = 0
+    if !c.h2.greeted {
+        let preface: [u8] = H2_PREFACE
+        if have < preface.len { return Fed { used: 0, after: .More } }
+        if !same(c.rx.view_range(0, preface.len), H2_PREFACE) { return Fed { used: have, after: .Close } }
+        at = preface.len
+        c.h2.greeted = true
+        h2_greet(mut c.out)
+    }
+    while at + 9 <= have {
+        if c.out.len() >= MAX_QUEUED { return Fed { used: at, after: .Paused } }
+        let bytes: [u8] = c.rx.view_range(0, have)
+        let len: u64 = (bytes[at].to_u64() << 16) | (bytes[at + 1].to_u64() << 8) | bytes[at + 2].to_u64()
+        let kind: u8 = bytes[at + 3]
+        let flags: u8 = bytes[at + 4]
+        let id: u32 = read_u32(bytes, at + 5) & 0x7fff_ffff
+        if len > FRAME_BYTES {
+            h2_goaway(mut c.out, c.h2.last, FRAME_SIZE_ERROR)
+            return Fed { used: have, after: .Close }
+        }
+        if at + 9 + len > have { break }
+        let from: u64 = at + 9
+        let to: u64 = from + len
+        at = to
+        // A header block may not be broken up by another frame.
+        if c.h2.block_stream != 0 && (kind != H2_CONTINUATION || id != c.h2.block_stream) {
+            h2_goaway(mut c.out, c.h2.last, PROTOCOL_ERROR)
+            return Fed { used: have, after: .Close }
+        }
+        if kind == H2_SETTINGS {
+            if flags & ACK != 0 { continue }
+            if len % 6 != 0 || id != 0 {
+                h2_goaway(mut c.out, c.h2.last, PROTOCOL_ERROR)
+                return Fed { used: have, after: .Close }
+            }
+            if !h2_settings(mut c, from, to) { return Fed { used: have, after: .Close } }
+            frame(mut c.out, 0, H2_SETTINGS, ACK, 0)
+        } else if kind == H2_WINDOW {
+            if len != 4 {
+                h2_goaway(mut c.out, c.h2.last, FRAME_SIZE_ERROR)
+                return Fed { used: have, after: .Close }
+            }
+            let n: i64 = (read_u32(c.rx.view_range(0, have), from) & 0x7fff_ffff).to_i64()
+            if id == 0 { c.h2.window += n } else {
+                for i in 0..c.h2.streams.len() { if c.h2.streams[i].id == id { c.h2.streams[i].window += n } }
+            }
+            h2_pump(mut c)
+        } else if kind == H2_PING {
+            if len != 8 || id != 0 {
+                h2_goaway(mut c.out, c.h2.last, FRAME_SIZE_ERROR)
+                return Fed { used: have, after: .Close }
+            }
+            if flags & ACK == 0 {
+                frame(mut c.out, 8, H2_PING, ACK, 0)
+                c.out.push_bytes(c.rx.view_range(from, to))
+            }
+        } else if kind == H2_HEADERS || kind == H2_CONTINUATION {
+            if id == 0 || id % 2 == 0 {
+                h2_goaway(mut c.out, c.h2.last, PROTOCOL_ERROR)
+                return Fed { used: have, after: .Close }
+            }
+            let start: u64 = from
+            let stop: u64 = to
+            if kind == H2_HEADERS {
+                if id > c.h2.last { c.h2.last = id } else if h2_stream_slot(mut c.h2, id) >= MAX_STREAMS {
+                    h2_goaway(mut c.out, c.h2.last, PROTOCOL_ERROR)
+                    return Fed { used: have, after: .Close }
+                }
+                if flags & PADDED != 0 {
+                    if start >= stop { return Fed { used: have, after: .Close } }
+                    let pad: u64 = c.rx.view_range(0, have)[start].to_u64()
+                    start += 1
+                    if pad > stop - start {
+                        h2_goaway(mut c.out, c.h2.last, PROTOCOL_ERROR)
+                        return Fed { used: have, after: .Close }
+                    }
+                    stop -= pad
+                }
+                if flags & PRIORITY_FLAG != 0 {
+                    if stop - start < 5 {
+                        h2_goaway(mut c.out, c.h2.last, PROTOCOL_ERROR)
+                        return Fed { used: have, after: .Close }
+                    }
+                    start += 5
+                }
+                c.h2.block_stream = id
+                c.h2.block_ends = flags & END_STREAM != 0
+            }
+            c.h2.block.push_bytes(c.rx.view_range(start, stop))
+            if flags & END_HEADERS != 0 {
+                if !h2_headers(mut c, max_body) { return Fed { used: have, after: .Close } }
+            }
+        } else if kind == H2_DATA {
+            let start: u64 = from
+            let stop: u64 = to
+            if flags & PADDED != 0 {
+                if start >= stop { return Fed { used: have, after: .Close } }
+                let pad: u64 = c.rx.view_range(0, have)[start].to_u64()
+                start += 1
+                if pad > stop - start {
+                    h2_goaway(mut c.out, c.h2.last, PROTOCOL_ERROR)
+                    return Fed { used: have, after: .Close }
+                }
+                stop -= pad
+            }
+            // The window is given back as soon as the bytes are taken, so a client may keep sending.
+            h2_window(mut c.out, 0, len.to_u32())
+            let slot: u64 = h2_stream_slot(mut c.h2, id)
+            if slot >= MAX_STREAMS || c.h2.streams[slot].head.is_empty() {
+                h2_rst(mut c.out, id, STREAM_CLOSED)
+                continue
+            }
+            h2_window(mut c.out, id, len.to_u32())
+            c.h2.streams[slot].body.push_bytes(c.rx.view_range(start, stop))
+            if flags & END_STREAM != 0 { h2_run(mut c, slot, max_body) }
+        } else if kind == H2_RST {
+            h2_drop_stream(mut c.h2, id)
+        } else if kind == H2_GOAWAY {
+            return Fed { used: have, after: .Close }
+        } else if kind == H2_PUSH {
+            h2_goaway(mut c.out, c.h2.last, PROTOCOL_ERROR)
+            return Fed { used: have, after: .Close }
+        }
+    }
+    Fed { used: at, after: .More }
+}
+
+/// Takes the peer's SETTINGS. False when they are not ones a peer may send.
+priv fn h2_settings<S>(mut c: Ctx<S>, from: u64, to: u64) -> bool {
+    let at: u64 = from
+    while at + 6 <= to {
+        let bytes: [u8] = c.rx.view_range(0, to)
+        let key: u64 = (bytes[at].to_u64() << 8) | bytes[at + 1].to_u64()
+        let value: u64 = read_u32(bytes, at + 2).to_u64()
+        at += 6
+        if key == 4 {
+            // Every stream's window moves with the setting, by what it changed by.
+            if value > 0x7fff_ffff { h2_goaway(mut c.out, c.h2.last, FLOW_ERROR); return false }
+            let step: i64 = value.to_i64() - c.h2.window_init
+            c.h2.window_init = value.to_i64()
+            for i in 0..c.h2.streams.len() { c.h2.streams[i].window += step }
+        } else if key == 5 {
+            if value < 16_384 || value > 16_777_215 { h2_goaway(mut c.out, c.h2.last, PROTOCOL_ERROR); return false }
+            c.h2.frame_max = std.num.min(value, FRAME_BYTES)
+        } else if key == 2 {
+            if value > 1 { h2_goaway(mut c.out, c.h2.last, PROTOCOL_ERROR); return false }
+        }
+    }
+    h2_pump(mut c)
+    true
+}

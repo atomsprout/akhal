@@ -27,6 +27,7 @@ priv fn settle<S>(mut w: Worker<S>, id: u64) {
 
 priv fn ring_drop<S>(mut w: Worker<S>, id: u64) needs { Native } {
     unpark(mut w, id)
+    free_h2(mut w, id)
     if w.conns[id].ssl != 0 { Native.tls_close(w.conns[id].ssl, false); w.conns[id].ssl = 0 }
     Native.ring_close(w.ring, w.conns[id].fd, id.to_u32(), w.conns[id].receiving, w.conns[id].sending)
     w.conns[id].fd = -1

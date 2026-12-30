@@ -2,7 +2,7 @@
 
 ENGINE=epoll tests the epoll engine; without it the server must be on io_uring. PORT moves both ports.
 """
-import base64, hashlib, io, os, resource, select, signal, socket, ssl, subprocess, sys, tempfile, time, unittest
+import base64, hashlib, io, os, resource, shutil, select, signal, socket, ssl, subprocess, sys, tempfile, time, unittest
 
 BIN = os.path.abspath(sys.argv.pop(1))
 PORT = int(os.environ.get("PORT", 18190))
@@ -247,6 +247,53 @@ def ws_read(s):
         n = int.from_bytes(need(8), "big")
     assert not second & 0x80, "a server frame is never masked"
     return first & 0x0f, need(n) if n else b""
+
+
+def curl(*args):
+    out = subprocess.run(["curl", "-s", "--http2-prior-knowledge", *args],
+                         capture_output=True, timeout=30)
+    return out.returncode, out.stdout
+
+
+@unittest.skipUnless(shutil.which("curl"), "curl is not installed")
+class Http2(unittest.TestCase):
+    """The cleartext side of HTTP/2, against the client the leaderboard validates with."""
+
+    def url(self, path):
+        return f"http://127.0.0.1:{PORT}{path}"
+
+    def test_prior_knowledge_negotiates_http2(self):
+        code, out = curl("-o", "/dev/null", "-w", "%{http_version} %{http_code}",
+                         self.url("/sum?a=13&b=42"))
+        self.assertEqual((code, out), (0, b"2 200"))
+
+    def test_the_answer_and_its_fields(self):
+        code, out = curl("-i", self.url("/sum?a=13&b=42"))
+        self.assertEqual(code, 0)
+        head, _, body = out.partition(b"\r\n\r\n")
+        self.assertTrue(head.startswith(b"HTTP/2 200"), head)
+        self.assertIn(b"content-type: text/plain; charset=utf-8", head)
+        self.assertIn(b"content-length: 2", head)
+        self.assertIn(b"\r\ndate: ", head)
+        self.assertEqual(body, b"55")
+
+    def test_a_body_over_streams(self):
+        payload = os.urandom(300_000)
+        with tempfile.NamedTemporaryFile() as f:
+            f.write(payload)
+            f.flush()
+            code, out = curl("--data-binary", "@" + f.name, self.url("/echo"))
+        self.assertEqual((code, len(out)), (0, len(payload)))
+        self.assertEqual(out, payload)
+
+    def test_the_same_port_still_speaks_http11(self):
+        out = subprocess.run(["curl", "-s", "-o", "/dev/null", "-w", "%{http_version}",
+                              self.url("/sum?a=1&b=2")], capture_output=True, timeout=30)
+        self.assertEqual(out.stdout, b"1.1")
+
+    def test_a_route_that_is_not_there(self):
+        code, out = curl("-o", "/dev/null", "-w", "%{http_code}", self.url("/nowhere"))
+        self.assertEqual((code, out), (0, b"404"))
 
 
 class WebSocket(unittest.TestCase):

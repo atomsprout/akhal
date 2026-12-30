@@ -23,6 +23,12 @@ fn trap(mut c: akhal.Ctx<State>) {
     c.set_status(none[at])
 }
 
+fn sum2(mut c: akhal.Ctx<State>) {
+    let a: i64 = c.query_i64("a") ?? 0
+    let b: i64 = c.query_i64("b") ?? 0
+    c.text(200, "${a + b}")
+}
+
 fn echo_ws(mut c: akhal.Ctx<State>) { c.echo_message() }
 
 fn env(name: str) -> u16 needs { std.sys.Env } { (std.num.parse_u64(std.sys.Env.var(name) ?? "0") ?? 0).to_u16() }
@@ -34,6 +40,7 @@ pub fn main() -> u8 {
     r.post("/wait/{ms}", wait)
     r.get("/trap", trap)
     r.ws("/ws", echo_ws)
+    r.get("/sum", sum2)
     provide { std.sys.Host, akhal.Native } {
         let o: akhal.Options = akhal.Options {
             port: env("PORT"), tls_port: env("TLS_PORT"), workers: 1, request_ms: 2_000, idle_ms: 4_000,
