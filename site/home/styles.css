@@ -96,14 +96,23 @@ nav a:hover { color: var(--gold-bright); text-decoration: none; }
 }
 .tag b { color: var(--gold); font-weight: 600; }
 
-h1 {
-  margin: 18px 0 0;
-  font-size: clamp(40px, 6vw, 62px);
-  line-height: 1.04;
-  letter-spacing: -0.028em;
-  font-weight: 700;
+.name {
+  margin: 20px 0 0;
+  font-size: clamp(52px, 8vw, 86px);
+  line-height: 1;
+  letter-spacing: -0.035em;
+  font-weight: 760;
 }
-h1 .sheen {
+
+h1 {
+  margin: 10px 0 0;
+  font-size: clamp(25px, 3.4vw, 34px);
+  line-height: 1.18;
+  letter-spacing: -0.02em;
+  font-weight: 600;
+  color: var(--sand);
+}
+.name .sheen {
   background: linear-gradient(100deg, var(--gold) 10%, var(--gold-bright) 40%, #fff6e0 50%,
     var(--gold-bright) 60%, var(--copper) 90%);
   background-size: 220% 100%;
@@ -117,7 +126,7 @@ h1 .sheen {
   50% { background-position: 0 0; }
 }
 @media (prefers-reduced-motion: reduce) {
-  h1 .sheen { animation: none; }
+  .name .sheen { animation: none; }
 }
 
 .lede { margin: 20px 0 0; font-size: 19px; color: var(--sand-dim); max-width: 34em; }

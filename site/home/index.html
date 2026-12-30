@@ -48,11 +48,12 @@ HTTP/2, WebSocket, gRPC and TLS 1.3.">
   <div class="hero-grid">
     <div>
       <span class="tag"><b>Prototype</b> · Blood 0.0.26 · Linux</span>
-      <h1>Express, at <span class="sheen">io_uring</span> speed.</h1>
+      <p class="name"><span class="sheen">Akhal</span></p>
+      <h1>Express-style routes, at io_uring speed.</h1>
       <p class="lede">
-        Akhal is an HTTP framework for <a href="https://github.com/anomalyco/blood">Blood</a>:
-        routes, middleware and a request context that read like Express, over one worker per core
-        and a shared io_uring buffer ring. HTTP/1.1, HTTP/2, WebSocket, gRPC and TLS 1.3, from
+        An HTTP framework for <a href="https://github.com/anomalyco/blood">Blood</a>: routes,
+        middleware and a request context that read like Express, over one worker per core and a
+        shared io_uring buffer ring. HTTP/1.1, HTTP/2, WebSocket, gRPC and TLS 1.3, from
         one <code>serve</code>.
       </p>
       <div class="buttons">
@@ -101,7 +102,7 @@ HTTP/2, WebSocket, gRPC and TLS 1.3.">
       <div class="small">of server CPU per baseline request, against cinatra's 7.8</div>
     </div>
     <div class="number">
-      <div class="big">114</div>
+      <div class="big">123</div>
       <div class="small">HttpArena validation checks pass, none failed</div>
     </div>
     <div class="number">
@@ -250,13 +251,14 @@ app.<span class="f">wrap</span>(server_name)
       <tr><td>json, compressed</td><td>31.9</td><td class="us">35.1</td><td class="us">32.8</td><td class="us">42.2</td></tr>
       <tr><td>json, over TLS</td><td>13.2</td><td class="us">12.3</td><td class="us">16.1</td><td class="us">16.8</td></tr>
       <tr><td>8 Gbit/s of bodies</td><td>49.5</td><td class="us">56.2</td><td class="us">64.1</td><td class="us">—</td></tr>
+      <tr><td>baseline over HTTP/2</td><td>1.21</td><td class="us">—</td><td class="us">1.54</td><td class="us">—</td></tr>
     </tbody>
   </table>
   <p class="note">
     Of these, cinatra and ntex are frameworks, the kind Akhal is ranked with; zix is an engine and
     is ranked apart. Runs on this VM differ by 10% and more, and HttpArena's own 64-core machine
     may order them differently. The project has no HttpArena result yet — the numbers above are
-    its own, taken on 2026-12-29, and the
+    its own, taken on 2026-12-29 and 2026-12-30, and the
     <a href="/guide/docs/ROADMAP.html">roadmap</a> says how.
   </p>
 </section>

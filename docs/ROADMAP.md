@@ -4,7 +4,8 @@
 
 The fastest web framework that is still pleasant to write in: Express-style routes, middleware and
 context, with first place on [HttpArena](https://www.http-arena.com) as the measure. The project has
-no HttpArena result yet. Its validation passes on Akhal when run locally: 81 checks, none failed.
+no HttpArena result yet. Its validation passes on Akhal when run locally: 123 checks, none failed,
+over the nineteen profiles the entry takes.
 
 Against entries of HttpArena on a 4-CPU VM, one CPU for the server: server CPU time per request in
 µs, median of 3 to 7 runs of 2 seconds (2026-12-29). A dash is a test the entry does not take. Runs
@@ -38,6 +39,18 @@ lower quartile of 12 runs each.
 | latency-1m, scaled | 10.7 | 10.6 | 11.0 | 9.5 | 14.9 |
 | connections-1m, scaled | 32.8 | 32.9 | 30.1 | 30.3 | 39.2 |
 | connections-1m, bytes per connection | 2,293 | 9,829 | 4,563 | 1,560 | 7,046 |
+
+Over HTTP/2, against ntex-h2, the one entry here that takes those profiles (2026-12-30, three
+interleaved runs of 3 seconds each, 256 connections of 100 streams):
+
+| | Akhal | ntex-h2 |
+|---|---:|---:|
+| baseline-h2, over TLS | 1.21 | 1.54 |
+| baseline-h2c | 1.08 | – |
+| json-h2c | 5.26 | – |
+| unary-grpc | 1.81 | – |
+
+A dash here is a profile ntex-h2 answered nothing on in this setup, not one it does not take.
 
 The two million-scale profiles are cut to the 64th of the bench host that one CPU is:
 latency-1m at 15,625 requests a second over 1,024 connections, connections-1m with 15,625
@@ -151,8 +164,10 @@ Done when the four profiles pass validation and the numbers are in the compariso
 
 ### 0.1.3: gRPC
 
-Two profiles, unary calls over cleartext h2 and over TLS. Needs protobuf encoding, unary calls, and
-gRPC's status codes and trailers on top of HTTP/2.
+Two profiles, unary calls over cleartext h2 and over TLS. In: `Routes.rpc` takes a method, and the
+handler reads the call's message and writes its answer by field number, so no handler touches
+protobuf bytes. Akhal carries the framing, `application/grpc`, and the trailers that end the
+stream, which HTTP/2 learned to send for it. Both profiles pass validation.
 
 ### 0.2.0: HTTP/3
 
