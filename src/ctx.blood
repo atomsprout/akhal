@@ -67,6 +67,8 @@ pub struct Ctx<S> {
     priv h2: H2,
     priv h2_on: bool,
     priv h2_stream: u32,
+    /// The files this worker has read, for `Routes.files`.
+    priv files: Vec<Kept>,
 }
 
 /// Runs the next middleware or the handler. Code after `c.next()` runs once the response has been

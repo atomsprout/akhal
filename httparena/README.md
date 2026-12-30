@@ -13,6 +13,7 @@
 | echo-ws, echo-ws-pipeline, echo-ws-limited | `/ws` | `c.echo_message`, behind `Routes.ws` |
 | baseline-h2, baseline-h2c | `/baseline2` | the baseline handler, over HTTP/2 |
 | json-h2c | `/json/{count}?m=` | the json-comp handler, over HTTP/2 |
+| static-h2 | `/static/*` | `Routes.files`, which sends the `.br` or `.gz` beside a file |
 
 ## Declarations
 

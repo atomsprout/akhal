@@ -111,6 +111,7 @@ pub fn main() -> u8 {
     r.wrap(akhal.compress)
     r.get("/json/{count}", products)
     provide { std.sys.Host, akhal.Native } {
+        r.files("/static", std.sys.Env.var("STATIC") ?? "/data/static")
         let dataset: str = std.sys.Env.var("DATASET") ?? "/data/dataset.json"
         let all: Vec<Product> = try { load(dataset)? } catch {
             std.sys.IoError { .. } => { std.sys.Stdio.eprintln("arena: cannot read $dataset"); return 1 },

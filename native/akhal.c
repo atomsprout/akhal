@@ -1,6 +1,8 @@
 // The system calls and the OpenSSL calls Akhal makes, behind flat functions.
 // I/O functions return a byte count, 0 for end of stream, -1 for "try again", -2 for a dead peer.
 #define _GNU_SOURCE
+#include <fcntl.h>
+#include <sys/stat.h>
 #include <errno.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -313,4 +315,30 @@ void akhal_tls_close(uint64_t s, bool clean) {
     if (clean && SSL_is_init_finished(ssl)) SSL_shutdown(ssl);
     ERR_clear_error();
     SSL_free(ssl);
+}
+
+// ---- files, for the static file handler
+
+// The size of `path`, with its last change in `stamp`, or -1 when it is no regular file.
+int64_t akhal_file_stat(const char *path, int64_t *stamp, size_t count) {
+    struct stat info;
+    if (count < 1) return -1;
+    if (stat(path, &info) != 0 || !S_ISREG(info.st_mode)) return -1;
+    *stamp = (int64_t)info.st_mtim.tv_sec * 1000000000 + info.st_mtim.tv_nsec;
+    return (int64_t)info.st_size;
+}
+
+// Reads the whole file into `buf`. The bytes read, or -1.
+int64_t akhal_file_read(const char *path, uint8_t *buf, size_t cap) {
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return -1;
+    uint64_t at = 0;
+    while (at < cap) {
+        ssize_t n = read(fd, buf + at, cap - at);
+        if (n < 0) { if (errno == EINTR) continue; close(fd); return -1; }
+        if (n == 0) break;
+        at += (uint64_t)n;
+    }
+    close(fd);
+    return (int64_t)at;
 }

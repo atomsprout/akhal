@@ -1,0 +1,148 @@
+/// Akhal's static file handler. A route registered with `Routes.files` answers from a directory:
+/// the file as it is on disk, or the `.br` or `.gz` beside it when the client takes one.
+///
+/// The handler keeps what it has read, and checks the file's size and the time of its last change
+/// on every request: replace a file and the next answer carries the new bytes. Nothing is read
+/// before a request asks for it.
+namespace akhal
+
+/// The most a file may be to be kept rather than read again.
+priv const KEEP_FILE: u64 = 4 * 1024 * 1024
+/// Files one worker keeps.
+priv const KEEP_FILES: u64 = 256
+
+/// A file as it was last read, and what it looked like on disk then.
+priv struct Kept {
+    path: str,
+    bytes: std.bytes.Bytes,
+    size: u64,
+    stamp: i64,
+}
+
+/// Registers the directory `root` at `prefix`, which the request's path follows: `files("/static",
+/// "/data/static")` answers `GET /static/app.js` with `/data/static/app.js`.
+///
+/// A path may hold letters, digits, `.`, `-`, `_` and `/` alone, and no segment of it may be `.`
+/// or `..`: anything else is refused with 404, so nothing outside `root` is ever opened.
+pub fn Routes.files<S>(mut r: Routes<S>, prefix: str, root: str) {
+    // Akhal answers the route itself, so the chain is the middleware and no handler.
+    let chain: Vec<fn(mut Ctx<S>)> = r.layers.clone()
+    let path: str = if prefix.ends_with("/") { "${prefix}*file" } else { "$prefix/*file" }
+    r.entries.push(Entry { method: .Get, path, chain, root: root.clone() })
+}
+
+/// True when `name` may be looked for under a root.
+priv fn plain_path(name: [u8]) -> bool {
+    if name.len == 0 || name.len > 1024 { return false }
+    let dots: u64 = 0
+    let segment: u64 = 0
+    for i in 0..name.len {
+        let b: u8 = name[i]
+        let ok: bool = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+            || b == '.' || b == '-' || b == '_' || b == '/'
+        if !ok { return false }
+        if b == '/' {
+            // No empty segment, and none that is `.` or `..`.
+            if segment == 0 || dots == segment { return false }
+            segment = 0
+            dots = 0
+        } else {
+            segment += 1
+            if b == '.' { dots += 1 }
+        }
+    }
+    segment != 0 && dots != segment
+}
+
+/// The type a file's name says it holds.
+priv fn kind_of(name: [u8]) -> str {
+    let dot: u64 = name.len
+    for i in 0..name.len { if name[i] == '.' { dot = i } }
+    if dot == name.len { return "application/octet-stream" }
+    let end: [u8] = name[dot..name.len]
+    if same(end, ".html") || same(end, ".htm") { "text/html; charset=utf-8" }
+    else if same(end, ".css") { "text/css; charset=utf-8" }
+    else if same(end, ".js") || same(end, ".mjs") { "text/javascript; charset=utf-8" }
+    else if same(end, ".json") { "application/json" }
+    else if same(end, ".svg") { "image/svg+xml" }
+    else if same(end, ".woff2") { "font/woff2" }
+    else if same(end, ".woff") { "font/woff" }
+    else if same(end, ".webp") { "image/webp" }
+    else if same(end, ".png") { "image/png" }
+    else if same(end, ".jpg") || same(end, ".jpeg") { "image/jpeg" }
+    else if same(end, ".gif") { "image/gif" }
+    else if same(end, ".ico") { "image/x-icon" }
+    else if same(end, ".txt") { "text/plain; charset=utf-8" }
+    else if same(end, ".xml") { "application/xml" }
+    else if same(end, ".wasm") { "application/wasm" }
+    else if same(end, ".map") { "application/json" }
+    else { "application/octet-stream" }
+}
+
+/// Answers from the route's directory, or with 404.
+priv fn send_file<S>(mut c: Ctx<S>) needs { Native } {
+    let name: [u8] = c.raw_param("file") ?? c.rx.view_range(0, 0)
+    if !plain_path(name) { c.text(404, "not found"); write_response(mut c); return }
+    let base: std.bytes.Bytes = std.bytes.Bytes.new()
+    base.push_str(c.table.roots[c.route])
+    if !c.table.roots[c.route].ends_with("/") { base.push_byte('/') }
+    base.push_bytes(name)
+    let kind: str = kind_of(name)
+    // A file beside the original, already compressed, is a file read rather than compression.
+    let encoding: str = ""
+    let accepts: str = c.header("accept-encoding") ?? ""
+    if accepts.contains("br") && open_file(mut c, base, ".br") { encoding = "br" }
+    else if accepts.contains("gzip") && open_file(mut c, base, ".gz") { encoding = "gzip" }
+    else if !open_file(mut c, base, "") { c.text(404, "not found"); write_response(mut c); return }
+    c.kind = kind
+    if !encoding.is_empty() { c.set("Content-Encoding", encoding) }
+    c.set("Vary", "Accept-Encoding")
+    c.code = 200
+    write_response(mut c)
+}
+
+/// Reads `base` with `suffix` into the response body, from what the worker kept where it can.
+/// False when there is no such file.
+priv fn open_file<S>(mut c: Ctx<S>, base: std.bytes.Bytes, suffix: str) -> bool needs { Native } {
+    let path: std.bytes.Bytes = std.bytes.Bytes.new()
+    path.push_bytes(base.view_range(0, base.len()))
+    path.push_str(suffix)
+    path.push_byte(0)
+    let name: str = std.text.from_utf8_lossy(path.view_range(0, path.len() - 1))
+    let stamp: Vec<i64> = [0]
+    let size: i64 = provide { std.mem.Arena } {
+        try { Native.file_stat(std.ffi.CStr.from_str(name)?, mut stamp) } catch { _ => -1 }
+    }
+    if size < 0 { return false }
+    let bytes: u64 = size.to_u64()
+    for i in 0..c.files.len() {
+        if c.files[i].path != name { continue }
+        if c.files[i].size != bytes || c.files[i].stamp != stamp[0] { break }
+        c.out_body.clear()
+        c.out_body.push_bytes(c.files[i].bytes.view_range(0, bytes))
+        return true
+    }
+    c.out_body.clear()
+    c.out_body.resize(bytes, 0)
+    let read: i64 = provide { std.mem.Arena } {
+        try { Native.file_read(std.ffi.CStr.from_str(name)?, mut c.out_body.slice_mut(0, bytes)) } catch { _ => -1 }
+    }
+    if read != size { c.out_body.clear(); return false }
+    keep_file(mut c, name, bytes, stamp[0])
+    true
+}
+
+/// Keeps the file just read, so the next request for it is a look at the disk and no more.
+priv fn keep_file<S>(mut c: Ctx<S>, name: str, size: u64, stamp: i64) {
+    if size > KEEP_FILE { return }
+    let slot: u64 = c.files.len()
+    for i in 0..c.files.len() { if c.files[i].path == name { slot = i } }
+    if slot == c.files.len() {
+        if c.files.len() >= KEEP_FILES { return }
+        c.files.push(Kept { path: name.clone(), bytes: std.bytes.Bytes.new(), size, stamp })
+    }
+    c.files[slot].size = size
+    c.files[slot].stamp = stamp
+    c.files[slot].bytes.clear()
+    c.files[slot].bytes.push_bytes(c.out_body.view_range(0, size))
+}

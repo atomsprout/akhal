@@ -1,7 +1,7 @@
 /// Routes, and the application they add up to.
 namespace akhal
 
-priv struct Entry<S> { method: http.Method, path: str, chain: Vec<fn(mut Ctx<S>)>, ws: bool = false }
+priv struct Entry<S> { method: http.Method, path: str, chain: Vec<fn(mut Ctx<S>)>, ws: bool = false, root: str = "" }
 
 /// Routes and middleware that belong together. Mount them under a prefix with `Routes.mount`.
 pub struct Routes<S> {
@@ -34,7 +34,7 @@ pub fn Routes.mount<S>(mut r: Routes<S>, prefix: str, inner: Routes<S>) {
         let chain: Vec<fn(mut Ctx<S>)> = r.layers.clone()
         for f in e.chain { chain.push(f) }
         let path: str = if e.path == "/" { prefix.clone() } else { "$prefix${e.path}" }
-        r.entries.push(Entry { method: e.method, path, chain, ws: e.ws })
+        r.entries.push(Entry { method: e.method, path, chain, ws: e.ws, root: e.root.clone() })
     }
 }
 
@@ -48,6 +48,8 @@ priv struct Table<S> {
     names: Vec<Vec<str>>,
     /// Whether route `i` takes a WebSocket upgrade.
     is_ws: Vec<bool>,
+    /// The directory route `i` serves files from, or the empty string.
+    roots: Vec<str>,
 }
 
 priv fn param_names(path: str) -> Vec<str> {
@@ -73,6 +75,7 @@ priv fn Table.build<S>(r: Routes<S>) -> Table<S> fails { http.RouteConflict } {
     let starts: Vec<u64> = [0]
     let names: Vec<Vec<str>> = []
     let is_ws: Vec<bool> = []
+    let roots: Vec<str> = []
     for i in 0..r.entries.len() {
         let e: view Entry<S> = r.entries[i]
         b.add(e.method, e.path, i.to_u32())?
@@ -80,12 +83,14 @@ priv fn Table.build<S>(r: Routes<S>) -> Table<S> fails { http.RouteConflict } {
         starts.push(chain.len())
         names.push(param_names(e.path))
         is_ws.push(e.ws)
+        roots.push(e.root.clone())
     }
     for f in r.layers { chain.push(f) }
     starts.push(chain.len())
     names.push([])
     is_ws.push(false)
-    Table { router: b.compile()?, chain, starts, names, is_ws }
+    roots.push("")
+    Table { router: b.compile()?, chain, starts, names, is_ws, roots }
 }
 
 /// An application ready to take requests: routes compiled, state in place.
@@ -126,6 +131,7 @@ pub fn build<S>(move state: S, r: Routes<S>) -> Ctx<S> fails { http.RouteConflic
         h2: h2_new(),
         h2_on: false,
         h2_stream: 0,
+        files: [],
     }
 }
 

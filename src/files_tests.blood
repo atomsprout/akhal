@@ -1,0 +1,62 @@
+namespace akhal
+
+priv fn files_app(root: str) -> Ctx<u64> fails { http.RouteConflict } {
+    let r: Routes<u64> = routes()
+    r.files("/static", root.clone())
+    build(0u64, r)?
+}
+
+priv fn asked(mut c: Ctx<u64>, target: str, accept: str) -> str needs { Native } {
+    let head: str = if accept.is_empty() {
+        "GET $target HTTP/1.1\r\nHost: a\r\n\r\n"
+    } else {
+        "GET $target HTTP/1.1\r\nHost: a\r\nAccept-Encoding: $accept\r\n\r\n"
+    }
+    c.exchange(head)
+}
+
+test "a path that could reach outside the directory is refused" {
+    for name in ["../dataset.json", "a/../../b", "..", "a/..", "%2e%2e/x", "a\\b", "a//b", "/x",
+                 "a/./b", ".", "a b", "a?b", "a%00.css"] {
+        assert !plain_path(name)
+    }
+    for name in ["reset.css", "a/b/c.js", "x.y.z", "a-b_c.woff2", "sub/dir/file.json"] {
+        assert plain_path(name)
+    }
+}
+
+test "a file's type comes from its name" {
+    assert kind_of("reset.css") == "text/css; charset=utf-8"
+    assert kind_of("app.js") == "text/javascript; charset=utf-8"
+    assert kind_of("manifest.json") == "application/json"
+    assert kind_of("regular.woff2") == "font/woff2"
+    assert kind_of("logo.svg") == "image/svg+xml"
+    assert kind_of("hero.webp") == "image/webp"
+    assert kind_of("LICENSE") == "application/octet-stream"
+}
+
+test "files come back, and what is not there is a 404" {
+    provide { Native } {
+        let c: Ctx<u64> = files_app("tests/files")?
+        let answer: str = asked(mut c, "/static/hello.txt", "")
+        assert answer.starts_with("HTTP/1.1 200 ")
+        assert answer.contains("Content-Type: text/plain; charset=utf-8\r\n")
+        assert answer.ends_with("hello from a file\n")
+        assert asked(mut c, "/static/nothing.txt", "").starts_with("HTTP/1.1 404 ")
+        assert asked(mut c, "/static/../dataset.json", "").starts_with("HTTP/1.1 404 ")
+    }
+}
+
+test "the file beside it is sent when the client takes it" {
+    provide { Native } {
+        let c: Ctx<u64> = files_app("tests/files")?
+        let plain: str = asked(mut c, "/static/hello.txt", "")
+        assert !plain.contains("Content-Encoding")
+        let zipped: str = asked(mut c, "/static/hello.txt", "gzip")
+        assert zipped.contains("Content-Encoding: gzip\r\n")
+        assert zipped.contains("Content-Type: text/plain; charset=utf-8\r\n")
+        assert zipped.contains("Vary: Accept-Encoding\r\n")
+        // The gzip beside it holds other bytes than the file itself.
+        assert !zipped.ends_with("hello from a file\n")
+    }
+}
