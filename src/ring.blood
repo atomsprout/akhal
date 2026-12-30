@@ -8,7 +8,6 @@ namespace akhal
 priv const RING_ACCEPT: u64 = 1
 priv const RING_RECV: u64 = 2
 priv const RING_SEND: u64 = 3
-priv const RING_REST: u64 = 4
 /// Completion flag: the multishot request goes on.
 priv const RING_MORE: u64 = 2
 priv const ENOBUFS: i64 = -105
@@ -32,40 +31,6 @@ priv fn ring_drop<S>(mut w: Worker<S>, id: u64) needs { Native } {
     Native.ring_close(w.ring, w.conns[id].fd, id.to_u32(), w.conns[id].receiving, w.conns[id].sending)
     w.conns[id].fd = -1
     settle(mut w, id)
-}
-
-/// Starts an idle connection resting: its receive ends, and `ring_received` hands it to `ring_watch`.
-priv fn ring_rest<S>(mut w: Worker<S>, id: u64) needs { Native } {
-    if w.rest < 0 || !w.conns[id].on_ring || w.conns[id].resting { return }
-    if !w.conns[id].receiving || w.conns[id].sending || w.conns[id].have > 0 { return }
-    if w.conns[id].closing || w.conns[id].hup || !w.conns[id].later.is_empty() { return }
-    w.conns[id].resting = true
-    Native.ring_cancel_recv(w.ring, id.to_u32())
-}
-
-/// Has `Worker.rest` say when a resting connection has input again.
-priv fn ring_watch<S>(mut w: Worker<S>, id: u64) needs { Native } {
-    if Native.epoll_rest(w.rest, w.conns[id].fd, id.to_u32(), w.conns[id].watched) == 0 {
-        w.conns[id].watched = true
-    } else {
-        w.conns[id].resting = false
-        ring_receive(mut w, id)
-    }
-}
-
-/// Receives again on the resting connections that `Worker.rest` reports.
-priv fn ring_wake<S>(mut w: Worker<S>, mut ready: Vec<u32>) needs { Native } {
-    loop {
-        let n: i32 = Native.epoll_wait(w.rest, mut ready, 0)
-        for i in 0..std.num.max(n, 0).to_u64() {
-            let id: u64 = (ready[i] & 0x7fff_ffff).to_u64()
-            // Closed, or its slot taken by another connection, since it began resting.
-            if id >= w.conns.len() || w.conns[id].fd < 0 || !w.conns[id].resting || w.conns[id].receiving { continue }
-            w.conns[id].resting = false
-            ring_receive(mut w, id)
-        }
-        if n.to_u64() < ready.len() { break }
-    }
 }
 
 priv fn ring_receive<S>(mut w: Worker<S>, id: u64) needs { Native } {
@@ -216,7 +181,7 @@ priv fn ring_held<S>(mut w: Worker<S>, id: u64) needs { Native } {
 
 priv fn ring_received<S>(mut w: Worker<S>, id: u64, res: i64, flags: u64) needs { Native } {
     if flags & RING_MORE == 0 { w.conns[id].receiving = false }
-    if res > 0 { w.conns[id].resting = false; ring_data(mut w, id, (flags >> 16).to_u32(), res.to_u64()) }
+    if res > 0 { ring_data(mut w, id, (flags >> 16).to_u32(), res.to_u64()) }
     if w.conns[id].fd < 0 {
         if w.conns[id].on_ring { settle(mut w, id) }
         return
@@ -230,8 +195,7 @@ priv fn ring_received<S>(mut w: Worker<S>, id: u64, res: i64, flags: u64) needs 
         w.conns[id].hup = true
         if !busy { ring_drop(mut w, id) }
     } else if res == ENOBUFS || res == ECANCELED {
-        if busy { return }
-        if w.conns[id].resting && w.conns[id].have == 0 { ring_watch(mut w, id) } else { ring_receive(mut w, id) }
+        if !busy { ring_receive(mut w, id) }
     } else {
         ring_drop(mut w, id)
     }
@@ -271,7 +235,6 @@ priv fn ring_loop<S>(mut w: Worker<S>, o: Options) needs { Native } {
     let listeners: [i32; 2] = [w.on.clear, w.on.sealed]
     let open: [bool; 2] = [false, w.on.tls == 0]
     let events: Vec<u64> = Vec.filled(1024, 0)
-    let ready: Vec<u32> = Vec.filled(EPOLL_BATCH, 0)
     let before: i64 = -1
     while !Native.stopping() {
         if w.second != before {
@@ -294,10 +257,6 @@ priv fn ring_loop<S>(mut w: Worker<S>, o: Options) needs { Native } {
             let res: i64 = if low > 0x7fff_ffff { low - 0x1_0000_0000 } else { low }
             if kind == RING_RECV { ring_received(mut w, id, res, flags) }
             else if kind == RING_SEND { ring_sent(mut w, id, res) }
-            else if kind == RING_REST {
-                ring_wake(mut w, mut ready)
-                if flags & RING_MORE == 0 { Native.ring_watch(w.ring, w.rest) }
-            }
             else if kind == RING_ACCEPT {
                 if res >= 0 { ring_accepted(mut w, res.to_i32(), if id == 1 { w.on.tls } else { 0 }) }
                 if flags & RING_MORE == 0 { open[id] = false }

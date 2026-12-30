@@ -19,8 +19,6 @@ pub extern service Native {
     priv fn ring_recv(ring: u64, fd: i32, id: u32) = "akhal_ring_recv"
     priv fn ring_send(ring: u64, fd: i32, id: u32, buf: [u8]) = "akhal_ring_send"
     priv fn ring_cancel_recv(ring: u64, id: u32) = "akhal_ring_cancel_recv"
-    priv fn ring_watch(ring: u64, ep: i32) = "akhal_ring_watch"
-    priv fn epoll_rest(ep: i32, fd: i32, token: u32, again: bool) -> i32 = "akhal_epoll_rest"
     priv fn ring_close(ring: u64, fd: i32, id: u32, receiving: bool, sending: bool) = "akhal_ring_close"
     priv fn ring_wait(ring: u64, mut out: [u64], timeout_us: i64) -> i32 = "akhal_ring_wait"
     priv fn tls_join(ctx: u64) -> u64 = "akhal_tls_join"
