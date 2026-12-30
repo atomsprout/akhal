@@ -1,0 +1,64 @@
+/// Middleware around what Akhal answers itself, and middleware that waits.
+namespace akhal
+
+priv fn guard(mut c: Ctx<u64>) {
+    c.set("X-Guard", "yes")
+    if c.query("key") == .Some("k") { c.keep("ada"); c.next() } else { c.text(401, "no") }
+}
+
+priv fn slow_guard(mut c: Ctx<u64>) { c.task("who", "", known) }
+priv fn known(mut c: Ctx<u64>) {
+    if c.reply_status() == 200 { c.keep(std.text.from_utf8_lossy(c.reply_body())); c.next() } else { c.text(401, "no") }
+}
+
+priv fn kept_name(mut c: Ctx<u64>) { let k: str = c.kept(); c.text(200, k) }
+priv fn who_later(mut c: Ctx<u64>) { c.after(5, kept_name) }
+priv fn say_who(mut c: Ctx<u64>) { let k: str = c.kept(); c.send_message(true, k); c.keep("$k!") }
+
+priv fn guarded(layer: fn(mut Ctx<u64>)) -> Ctx<u64> fails { http.RouteConflict } {
+    let r: Routes<u64> = routes()
+    r.wrap(layer)
+    r.files("/static", "tests/files")
+    r.ws("/ws", say_who)
+    r.get("/who", kept_name)
+    r.get("/later", who_later)
+    build(0u64, r)?
+}
+
+priv const UPGRADE_REST: str = "HTTP/1.1\r\nHost: a\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+
+test "middleware guards files and upgrades" {
+    provide { Native } {
+        let c: Ctx<u64> = guarded(guard)?
+        assert c.exchange("GET /static/hello.txt HTTP/1.1\r\nHost: a\r\n\r\n").starts_with("HTTP/1.1 401 ")
+        let file: str = c.exchange("GET /static/hello.txt?key=k HTTP/1.1\r\nHost: a\r\n\r\n")
+        assert file.starts_with("HTTP/1.1 200 ") && file.contains("X-Guard: yes\r\n")
+        assert c.exchange("GET /static/none.txt?key=k HTTP/1.1\r\nHost: a\r\n\r\n").starts_with("HTTP/1.1 404 ")
+        assert c.exchange("GET /ws $UPGRADE_REST").starts_with("HTTP/1.1 401 ") && !c.ws
+        let up: str = c.exchange("GET /ws?key=k $UPGRADE_REST")
+        assert up.starts_with("HTTP/1.1 101 ") && up.contains("X-Guard: yes\r\n") && c.ws
+        // Each message finds what the guard kept, and what the message before it did.
+        assert c.kept() == "ada"
+        c.rx.clear()
+        for _i in 0..2 { c.rx.push_bytes([0x81, 0x80, 0, 0, 0, 0]) }
+        let _ = feed(mut c, c.rx.len(), MAX_BODY)
+        assert c.kept() == "ada!!"
+    }
+}
+
+test "middleware that waits goes on with the rest of the chain" {
+    provide { Native } {
+        let c: Ctx<u64> = guarded(slow_guard)?
+        for path in ["/who", "/later"] {
+            c.stub_reply(200, "eve")
+            assert c.exchange("GET $path HTTP/1.1\r\nHost: a\r\n\r\n").ends_with("\r\n\r\neve")
+        }
+        c.stub_reply(500, "")
+        assert c.exchange("GET /who HTTP/1.1\r\nHost: a\r\n\r\n").starts_with("HTTP/1.1 401 ")
+        c.stub_reply(200, "eve")
+        assert c.exchange("GET /static/hello.txt HTTP/1.1\r\nHost: a\r\n\r\n").starts_with("HTTP/1.1 200 ")
+        c.stub_reply(200, "eve")
+        assert c.exchange("GET /ws $UPGRADE_REST").starts_with("HTTP/1.1 101 ")
+        assert c.kept() == "eve"
+    }
+}

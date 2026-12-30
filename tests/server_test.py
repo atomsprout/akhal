@@ -410,6 +410,33 @@ class WebSocket(unittest.TestCase):
             s.sendall(ws_frame(op, payload))
             self.assertEqual(ws_read(s), (op, payload))
 
+    def test_a_guard_that_waits_and_what_each_connection_keeps(self):
+        rooms = {}
+        for user in (b"ada", b"eve"):
+            s = socket.create_connection(("127.0.0.1", PORT), timeout=10)
+            self.addCleanup(s.close)
+            head, _ = ws_open(s, b"/in/room?user=" + user)
+            self.assertTrue(head.startswith(b"HTTP/1.1 101 "), head[:40])
+            self.assertIn(b"X-User: " + user, head)
+            rooms[user] = s
+        for want in (b" 1", b" 1 2", b" 1 2 3"):
+            for user, s in rooms.items():
+                s.sendall(ws_frame(1, want[-1:]))
+                self.assertEqual(ws_read(s), (1, user + want))
+        # The first message may come along with the upgrade.
+        s = socket.create_connection(("127.0.0.1", PORT), timeout=10)
+        self.addCleanup(s.close)
+        s.sendall(b"GET /in/room?user=bob HTTP/1.1\r\nHost: a\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                  b"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n" + ws_frame(1, b"hi"))
+        head = b""
+        while not head.endswith(b"\r\n\r\n"): head += s.recv(1)
+        self.assertEqual(ws_read(s), (1, b"bob hi"))
+        for path, status in ((b"/in/room", 401), (b"/in/private/hello.txt", 401), (b"/in/private/hello.txt?user=ada", 200)):
+            s = socket.create_connection(("127.0.0.1", PORT), timeout=10)
+            self.addCleanup(s.close)
+            s.sendall(b"GET " + path + b" HTTP/1.1\r\nHost: a\r\n\r\n")
+            self.assertEqual(read_reply(s.makefile("rb"))[0], status)
+
     def test_five_messages_in_a_burst(self):
         s = self.connect()
         want = [os.urandom(8).hex().encode() for _ in range(5)]

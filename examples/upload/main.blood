@@ -1,0 +1,105 @@
+/// Files sent from a form, kept on disk and served back: `blood run upload.main`, then open
+/// http://localhost:8080, or
+///
+///     curl -F file=@photo.jpg localhost:8080/files
+///
+namespace upload
+
+/// The largest upload taken. The whole of it is in memory while it arrives.
+const MAX_UPLOAD: u64 = 32 * 1024 * 1024
+
+@derive(Copy)
+struct State {}
+
+const PAGE: str = r#"<!doctype html><meta charset="utf-8"><title>Upload</title>
+<form method="post" action="/files" enctype="multipart/form-data">
+<input type="file" name="file" required> <button>Send</button></form>"#
+
+fn page(mut c: akhal.Ctx<State>) { c.bytes(200, "text/html; charset=utf-8", PAGE) }
+
+fn receive(mut c: akhal.Ctx<State>) {
+    let kind: str = c.header("content-type") ?? ""
+    let parts: Vec<akhal.Part> = try { akhal.multipart_parts(c.body(), akhal.multipart_boundary(kind), 10)? } catch {
+        _ => { c.text(400, "expected a form with a file\n"); return },
+    }
+    for p in parts {
+        if p.name != "file" || p.file.is_empty() { continue }
+        let end: str = ending(p.file)
+        if end.is_empty() { c.text(415, "only .jpg, .png, .gif, .webp, .pdf and .txt\n"); return }
+        // The name on disk is ours: the client's could be a path, or someone else's file.
+        let name: str = "${std.enc.hex_str(c.random(16))}$end"
+        c.keep(name)
+        let bytes: Vec<u8> = c.body()[p.from..p.to].to_vec()
+        c.task(name, bytes, received)
+        return
+    }
+    c.text(400, "no file in the form\n")
+}
+
+fn received(mut c: akhal.Ctx<State>) {
+    if c.reply_status() != 200 { c.text(500, "the file could not be kept\n"); return }
+    c.set("Location", "/files/${c.kept()}")
+    let text: str = "/files/${c.kept()}\n"
+    c.text(201, text)
+}
+
+/// The ending of a file's name when it is of a kind that is safe to serve back, or nothing. HTML and SVG
+/// are not: they would run their author's scripts on this site.
+fn ending(file: str) -> str {
+    let name: str = file.lower()
+    for end in [".jpg", ".png", ".gif", ".webp", ".pdf", ".txt"] { if name.ends_with(end) { return end.clone() } }
+    ""
+}
+
+/// Middleware: keeps browsers from taking a file for something it does not say it is.
+fn as_it_says(mut c: akhal.Ctx<State>) {
+    c.set("X-Content-Type-Options", "nosniff")
+    c.next()
+}
+
+/// Writes files into `dir`. A task here is the name of a file, and its input is the bytes.
+layer Disk(dir: str): akhal.Tasks needs { std.sys.Fs } {
+    fn run(name: str, input: [u8]) -> Vec<u8> fails { akhal.TaskFailed } {
+        try { std.sys.Fs.write("$dir/$name", input.to_vec())?; [] } catch {
+            std.sys.IoError { .. } => fail akhal.TaskFailed { why: "cannot write $name" },
+        }
+    }
+}
+
+fn app(dir: str) -> akhal.Routes<State> {
+    let app: akhal.Routes<State> = akhal.routes()
+    app.wrap(as_it_says)
+    app.get("/", page)
+    app.post("/files", receive)
+    app.files("/files", dir)
+    app
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let dir: str = std.sys.Env.var("UPLOADS") ?? "uploads"
+        try { std.sys.Fs.make_dir_all(dir)? } catch {
+            e => { std.sys.Stdio.eprintln("upload: $e"); return 1 },
+        }
+        provide { akhal.Native, Disk(dir) } {
+            let o: akhal.Options = akhal.Options { port: 8080, helpers: 2, max_body: MAX_UPLOAD }
+            try { akhal.serve_with_tasks(State {}, app(dir), o)?; 0 } catch {
+                e => { std.sys.Stdio.eprintln("upload: $e"); 1 },
+            }
+        }
+    }
+}
+
+test "a file in a form is kept under a name of our own" {
+    provide { akhal.Native } {
+        let c: akhal.Ctx<State> = akhal.build(State {}, app("/nowhere"))?
+        let form: str = "--B\r\nContent-Disposition: form-data; name=\"file\"; filename=\"../../a.PNG\"\r\n\r\nbytes\r\n--B--\r\n"
+        let head: str = "POST /files HTTP/1.1\r\nHost: a\r\nContent-Type: multipart/form-data; boundary=B\r\n"
+        c.stub_reply(200, "")
+        let got: str = c.exchange("${head}Content-Length: ${form.len()}\r\n\r\n$form")
+        assert got.starts_with("HTTP/1.1 201 ") && got.ends_with(".png\n") && !got.contains("..")
+        let html: str = form.replace("a.PNG", "a.html")
+        assert c.exchange("${head}Content-Length: ${html.len()}\r\n\r\n$html").starts_with("HTTP/1.1 415 ")
+        assert c.exchange("${head}Content-Length: 1\r\n\r\nx").starts_with("HTTP/1.1 400 ")
+    }
+}

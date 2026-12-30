@@ -195,10 +195,10 @@ pub fn main() -> u8 {
     r.post("/echo", echo)
     r.post("/parse", parse_body)
     r.ws("/ws", echo_ws)
-    r.wrap(akhal.compress)
-    r.get("/json/{count}", products)
     provide { std.sys.Host, akhal.Native } {
         r.files("/static", std.sys.Env.var("STATIC") ?? "/data/static")
+        r.wrap(akhal.compress)
+        r.get("/json/{count}", products)
         r.rpc("/benchmark.BenchmarkService/GetSum", get_sum)
         r.get("/spec", spec)
         r.post("/spec", spec_echo)

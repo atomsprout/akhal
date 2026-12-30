@@ -1,0 +1,9 @@
+/// A JSON API over SQLite: create, read, update, delete.
+Package {
+    name: "notes"
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Env]
+    deps: [
+        Dep { name: "akhal", allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+    ]
+}

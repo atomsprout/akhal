@@ -1,0 +1,6 @@
+/// Files sent from a form, kept on disk and served back.
+Package {
+    name: "upload"
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Env]
+    deps: [Dep { name: "akhal", allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }]
+}

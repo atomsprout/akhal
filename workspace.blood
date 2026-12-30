@@ -1,6 +1,6 @@
 Workspace {
     toolchain: "0.0.26"
-    members: [".", "examples/hello", "bench/akhal", "bench/layers", "tests/live", "httparena"]
+    members: [".", "examples/hello", "examples/notes", "examples/login", "examples/upload", "examples/events", "bench/akhal", "bench/layers", "tests/live", "httparena"]
     grants: [
         Grant { via: ["http", "schedule"], caps: [.Clock] }
         Grant { via: ["http", "tls"], caps: [.Fs] }

@@ -1,0 +1,6 @@
+/// Signing in with a password, and routes only a signed-in user gets.
+Package {
+    name: "login"
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Env]
+    deps: [Dep { name: "akhal", allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }]
+}

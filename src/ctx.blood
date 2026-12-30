@@ -101,7 +101,8 @@ pub struct Ctx<S> {
 /// Runs the next middleware or the handler. Code after `c.next()` runs once the response has been
 /// built; a middleware that never calls it answers the request itself.
 pub fn Ctx.next<S>(mut c: Ctx<S>) {
-    if c.step >= c.stop { return }
+    // Past the end says that the whole chain was run, which is when a file is sent or an upgrade taken.
+    if c.step >= c.stop { c.step = c.stop + 1; return }
     let f = c.table.chain[c.step]
     c.step += 1
     c.running = .Some(f)

@@ -22,9 +22,13 @@ priv const CLOSE_TOO_BIG: u64 = 1009
 priv const CLOSE_NORMAL: u64 = 1000
 priv const CLOSE_BAD_DATA: u64 = 1007
 
-/// Registers `handler` for WebSocket messages on `path`. Akhal answers the upgrade itself, so the
-/// middleware around the route does not run; `handler` runs once for each message that arrives,
+/// Registers `handler` for WebSocket messages on `path`. It runs once for each message that arrives,
 /// and reads it with `Ctx.message`.
+///
+/// The middleware around the route runs for the upgrade, which Akhal takes once all of it has called
+/// `c.next()`, and not for the messages. What it gave to `Ctx.keep` is there for each message, and so
+/// is what the handler keeps: `kept` belongs to the connection. Browsers let any site open a
+/// WebSocket to yours with your user's cookies, so check `Origin` there as well as who the user is.
 pub fn Routes.ws<S>(mut r: Routes<S>, path: str, handler: fn(mut Ctx<S>)) {
     let chain: Vec<fn(mut Ctx<S>)> = r.layers.clone()
     chain.push(handler)
@@ -80,7 +84,9 @@ priv fn upgrade<S>(mut c: Ctx<S>) needs { Native } {
     c.out.push_str("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ")
     let accept: str = std.enc.base64_str(hash, .Standard)
     c.out.push_str(accept)
-    c.out.push_str("\r\n\r\n")
+    c.out.push_str("\r\n")
+    c.out.push_bytes(c.fields)
+    c.out.push_str("\r\n")
     c.ws = true
     c.ws_route = c.route
 }
@@ -294,4 +300,7 @@ priv fn call_ws<S>(mut c: Ctx<S>) {
     c.step = c.table.starts[c.route + 1] - 1
     c.stop = c.table.starts[c.route + 1]
     c.next()
+    // A message is answered at once or not at all.
+    c.then = .None
+    c.ask = .Time
 }

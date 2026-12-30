@@ -189,3 +189,117 @@ pub fn json_shape_ok(body: [u8], max_depth: u64, max_digits: u64) -> bool {
     }
     depth == 0 && !in_text
 }
+
+/// One part of a `multipart/form-data` body: a field of a form, or a file.
+pub struct Part {
+    /// The form field's name.
+    pub name: str,
+    /// The file's name as the client gave it, or the empty string for a plain field. It is the
+    /// client's text: never use it as a path.
+    pub file: str,
+    /// The part's `Content-Type`, or the empty string.
+    pub kind: str,
+    /// Where its bytes are in the body: `body[part.from..part.to]`.
+    pub from: u64,
+    pub to: u64,
+}
+
+/// The parts of a `multipart/form-data` body, at most `max_parts` of them. `boundary` is what
+/// `multipart_boundary` finds in the request's `Content-Type`.
+pub fn multipart_parts(body: [u8], boundary: [u8], max_parts: u64) -> Vec<Part> fails { Bodied } {
+    if boundary.is_empty() || boundary.len > 70 { fail .Broken }
+    let mark: std.bytes.Bytes = std.bytes.Bytes.new()
+    mark.push_str("\r\n--")
+    mark.push_bytes(boundary)
+    let parts: Vec<Part> = []
+    // The first mark may stand at the body's start, without the line's end before it.
+    let first: [u8] = mark.view_range(2, mark.len())
+    let at: u64 = 0
+    if body.len >= first.len && same_bytes(body[0..first.len], first) { at = first.len } else {
+        at = std.bytes.find(body, 0, body.len, mark.view_of())
+        if at == body.len { fail .Broken }
+        at += mark.len()
+    }
+    loop {
+        if at + 2 > body.len { fail .Broken }
+        if body[at] == '-' && body[at + 1] == '-' { return parts }
+        // Spaces may follow the mark on its line.
+        while at < body.len && (body[at] == ' ' || body[at] == '\t') { at += 1 }
+        if at + 2 > body.len || body[at] != '\r' || body[at + 1] != '\n' { fail .Broken }
+        if parts.len() >= max_parts { fail .TooBig }
+        // From the line's end that closes the mark, so that a part without fields is found too.
+        let head: u64 = std.bytes.find(body, at, body.len, "\r\n\r\n")
+        if head == body.len { fail .Broken }
+        let part: Part = Part { name: "", file: "", kind: "", from: head + 4, to: 0 }
+        let line: u64 = at + 2
+        while line < head {
+            let end: u64 = std.num.min(std.bytes.find(body, line, body.len, "\r\n"), head)
+            let colon: u64 = std.bytes.find_byte(body, line, end, ':')
+            if colon < end {
+                let value: [u8] = std.bytes.trim_ascii(body[colon + 1..end])
+                if std.bytes.eq_ignore_ascii_case(body, line, colon, "content-disposition") {
+                    part.name = quoted(value, "name=")
+                    part.file = quoted(value, "filename=")
+                } else if std.bytes.eq_ignore_ascii_case(body, line, colon, "content-type") {
+                    part.kind = std.text.from_utf8_lossy(value)
+                }
+            }
+            line = end + 2
+        }
+        let end: u64 = std.bytes.find(body, head + 2, body.len, mark.view_of())
+        if end == body.len { fail .Broken }
+        part.to = std.num.max(end, part.from)
+        parts.push(move part)
+        at = end + mark.len()
+    }
+}
+
+/// The value of the parameter `key`, such as `name=`, among those of a header value, its quotes and
+/// escapes taken off. The empty string when it is not there.
+priv fn quoted(value: [u8], key: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let want: [u8] = key
+    let at: u64 = 0
+    let inside: bool = false
+    while at < value.len {
+        if value[at] == '"' { inside = !inside }
+        else if inside && value[at] == '\\' { at += 1 }
+        else if value[at] == ';' && !inside {
+            at += 1
+            while at < value.len && value[at] == ' ' { at += 1 }
+            if at + want.len > value.len || !std.bytes.eq_ignore_ascii_case(value, at, at + want.len, key) { continue }
+            at += want.len
+            let marked: bool = at < value.len && value[at] == '"'
+            if marked { at += 1 }
+            while at < value.len && value[at] != (if marked { '"' } else { ';' }) {
+                // Browsers write a quote as %22 and leave a backslash alone, so only `\"` is an escape.
+                if marked && value[at] == '\\' && at + 1 < value.len && value[at + 1] == '"' { at += 1 }
+                out.push_byte(value[at])
+                at += 1
+            }
+            break
+        }
+        at += 1
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// The cookie `name` as the client sent it, its quotes taken off. Send one with
+/// `c.set("Set-Cookie", "name=value; Path=/; HttpOnly; Secure; SameSite=Lax")`.
+pub fn Ctx.cookie<S>(c: Ctx<S>, name: str) -> Option<str> {
+    let all: str = c.header("cookie")?
+    let b: [u8] = all
+    let want: [u8] = name
+    let at: u64 = 0
+    while at < b.len {
+        let end: u64 = std.bytes.find_byte(b, at, b.len, ';')
+        let eq: u64 = std.bytes.find_byte(b, at, end, '=')
+        if eq < end && same_bytes(std.bytes.trim_ascii(b[at..eq]), want) {
+            let value: [u8] = std.bytes.trim_ascii(b[eq + 1..end])
+            if value.len >= 2 && value[0] == '"' && value[value.len - 1] == '"' { value = value[1..value.len - 1] }
+            return .Some(std.text.from_utf8_lossy(value))
+        }
+        at = end + 1
+    }
+    .None
+}

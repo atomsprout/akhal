@@ -1,0 +1,151 @@
+/// A JSON API over SQLite: `blood run notes.main`, then
+///
+///     curl -d '{"text":"buy oats"}' localhost:8080/notes
+///     curl localhost:8080/notes
+///     curl -X PUT -d '{"text":"buy hay"}' localhost:8080/notes/1
+///     curl -X DELETE localhost:8080/notes/1
+///
+/// A handler does no I/O itself. It hands a task to a helper process, which has the database, and
+/// names the handler that answers once the task is done.
+namespace notes
+
+@derive(std.Json)
+struct Note { id: i64, text: str }
+
+/// What a client sends to create or change a note.
+@derive(std.Json)
+struct Draft { text: str }
+
+/// Nothing: all of it is in the database, where every worker process sees it.
+@derive(Copy)
+struct State {}
+
+// ---- handlers
+
+fn list(mut c: akhal.Ctx<State>) { c.task("list", "", answer) }
+
+fn read(mut c: akhal.Ctx<State>) {
+    let id: i64 = c.param_i64("id") ?? 0
+    c.task("read", std.json.encode(id), answer)
+}
+
+fn create(mut c: akhal.Ctx<State>) {
+    if draft(mut c) is .Some(d) { c.set_status(201); c.task("create", std.json.encode(d), answer) }
+}
+
+fn update(mut c: akhal.Ctx<State>) {
+    let id: i64 = c.param_i64("id") ?? 0
+    if draft(mut c) is .Some(d) { c.task("update", std.json.encode(Note { id, text: d.text.clone() }), answer) }
+}
+
+fn delete(mut c: akhal.Ctx<State>) {
+    let id: i64 = c.param_i64("id") ?? 0
+    c.task("delete", std.json.encode(id), answer)
+}
+
+/// The body as a draft, or `None` after having answered that it is not one.
+fn draft(mut c: akhal.Ctx<State>) -> Option<Draft> {
+    let d: Draft = try { c.json<State, Draft>()? } catch {
+        std.json.Bad { .. } => { c.text(400, "expected {\"text\": \"...\"}\n"); return .None },
+    }
+    if d.text.trim().is_empty() || d.text.len() > 10_000 { c.text(422, "text must have 1 to 10000 bytes\n"); return .None }
+    .Some(d)
+}
+
+/// Goes on when a task is done: its answer is the response's body.
+fn answer(mut c: akhal.Ctx<State>) {
+    if c.reply_status() != 200 { c.text(503, "the database is not available\n"); return }
+    if c.reply_body().is_empty() { c.text(404, "no such note\n"); return }
+    let body: Vec<u8> = c.reply_body().to_vec()
+    // 200, or the 201 that `create` set before it began to wait.
+    let status: u16 = c.status()
+    c.bytes(status, "application/json", body)
+}
+
+fn app() -> akhal.Routes<State> {
+    let app: akhal.Routes<State> = akhal.routes()
+    app.get("/notes", list)
+    app.post("/notes", create)
+    app.get("/notes/{id}", read)
+    app.put("/notes/{id}", update)
+    app.delete("/notes/{id}", delete)
+    app
+}
+
+// ---- tasks, in the helper processes
+
+/// The database at `path`. Each task opens it, because the helpers are forked after this layer is made
+/// and a connection may not be shared between processes.
+layer Store(path: str): akhal.Tasks needs { std.sys.Fs } {
+    fn run(name: str, input: [u8]) -> Vec<u8> fails { akhal.TaskFailed } {
+        try { std.bytes.of_str(work(path, name, input)?) } catch {
+            std.json.Bad { .. } => fail akhal.TaskFailed { why: "bad input" },
+            _ => fail akhal.TaskFailed { why: "database error" },
+        }
+    }
+}
+
+/// Does the task `name`. The answer is JSON, or empty when there is no such note.
+fn work(path: str, name: str, input: [u8]) -> str needs { std.sys.Fs } fails { std.json.Bad, bsqlite.Error } {
+    let db: bsqlite.Database = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    // Another helper may be writing.
+    db.set_busy_timeout(std.time.seconds(5))
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS notes (id INTEGER PRIMARY KEY, text TEXT NOT NULL)")?
+    if name == "list" { return std.json.encode(notes_in(db.query("SELECT id, text FROM notes ORDER BY id")?)) }
+    let found: Vec<Note> = if name == "create" {
+        let d: Draft = std.json.decode_bytes<Draft>(input)?
+        notes_in(db.returning_params("INSERT INTO notes (text) VALUES (?) RETURNING id, text", [bsqlite.OwnedVal.text(d.text)])?)
+    } else if name == "update" {
+        let n: Note = std.json.decode_bytes<Note>(input)?
+        notes_in(db.returning_params("UPDATE notes SET text = ? WHERE id = ? RETURNING id, text", [bsqlite.OwnedVal.text(n.text), .Int(n.id)])?)
+    } else {
+        let id: i64 = std.json.decode_bytes<i64>(input)?
+        if name == "delete" { notes_in(db.returning_params("DELETE FROM notes WHERE id = ? RETURNING id, text", [.Int(id)])?) }
+        else { notes_in(db.query_params("SELECT id, text FROM notes WHERE id = ?", [.Int(id)])?) }
+    }
+    if found.is_empty() { "" } else { std.json.encode(found[0]) }
+}
+
+fn notes_in(rows: bsqlite.RowSet) -> Vec<Note> {
+    let out: Vec<Note> = []
+    for r in rows.rows { out.push(Note { id: r.vals[0].as_i64() ?? 0, text: r.vals[1].as_str() ?? "" }) }
+    out
+}
+
+// ----
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let path: str = std.sys.Env.var("DATABASE") ?? "notes.db"
+        provide { akhal.Native, Store(path) } {
+            try { akhal.serve_with_tasks(State {}, app(), akhal.Options { port: 8080, helpers: 2 })?; 0 } catch {
+                e => { std.sys.Stdio.eprintln("notes: $e"); 1 },
+            }
+        }
+    }
+}
+
+test "a handler checks what it is sent before it asks for a task" {
+    provide { akhal.Native } {
+        let c: akhal.Ctx<State> = akhal.build(State {}, app())?
+        let bad: str = c.exchange("POST /notes HTTP/1.1\r\nHost: a\r\nContent-Length: 11\r\n\r\n{\"text\":\"\"}")
+        assert bad.starts_with("HTTP/1.1 422 ")
+        c.stub_reply(200, "{\"id\":1,\"text\":\"hay\"}")
+        let made: str = c.exchange("POST /notes HTTP/1.1\r\nHost: a\r\nContent-Length: 14\r\n\r\n{\"text\":\"hay\"}")
+        assert made.starts_with("HTTP/1.1 201 ") && made.ends_with("{\"id\":1,\"text\":\"hay\"}")
+        c.stub_reply(200, "")
+        assert c.exchange("GET /notes/9 HTTP/1.1\r\nHost: a\r\n\r\n").starts_with("HTTP/1.1 404 ")
+    }
+}
+
+test "the tasks keep notes" {
+    provide { std.sys.MemFs } {
+        assert work("/n.db", "create", "{\"text\":\"it's hay\"}")? == "{\"id\":1,\"text\":\"it's hay\"}"
+        assert work("/n.db", "create", "{\"text\":\"oats\"}")? == "{\"id\":2,\"text\":\"oats\"}"
+        assert work("/n.db", "update", "{\"id\":2,\"text\":\"barley\"}")? == "{\"id\":2,\"text\":\"barley\"}"
+        assert work("/n.db", "delete", "1")? == "{\"id\":1,\"text\":\"it's hay\"}"
+        assert work("/n.db", "read", "1")? == ""
+        assert work("/n.db", "list", "")? == "[{\"id\":2,\"text\":\"barley\"}]"
+    }
+}

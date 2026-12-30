@@ -114,6 +114,24 @@ layer Work: akhal.Tasks needs { std.sys.Clock } {
 fn random(mut c: akhal.Ctx<State>) { let r: Vec<u8> = c.random(5000); c.text(200, std.enc.hex_str(r)) }
 fn now(mut c: akhal.Ctx<State>) { let t: i64 = c.now(); c.number(200, t) }
 
+/// Asks a helper who the user is before it lets the request through.
+fn guard(mut c: akhal.Ctx<State>) {
+    let user: Vec<u8> = std.bytes.of_str(c.query("user") ?? "")
+    c.task("echo", user, guarded)
+}
+fn guarded(mut c: akhal.Ctx<State>) {
+    if c.reply_body().is_empty() { c.text(401, "who are you?"); return }
+    c.keep(std.text.from_utf8_lossy(c.reply_body()))
+    c.set("X-User", c.kept())
+    c.next()
+}
+/// Says who sent the message, and how the messages before it on the connection add up.
+fn say(mut c: akhal.Ctx<State>) {
+    let all: str = "${c.kept()} ${std.text.from_utf8_lossy(c.message())}"
+    c.send_message(true, all)
+    c.keep(all)
+}
+
 fn env(name: str) -> u16 needs { std.sys.Env } { (std.num.parse_u64(std.sys.Env.var(name) ?? "0") ?? 0).to_u16() }
 
 pub fn main() -> u8 {
@@ -133,6 +151,11 @@ pub fn main() -> u8 {
     r.post("/task/{name}", task)
     r.get("/random", random)
     r.get("/now", now)
+    let inner: akhal.Routes<State> = akhal.routes()
+    inner.wrap(guard)
+    inner.ws("/room", say)
+    inner.files("/private", "tests/files")
+    r.mount("/in", inner)
     provide { std.sys.Host, akhal.Native, Work } {
         let o: akhal.Options = akhal.Options {
             port: env("PORT"), tls_port: env("TLS_PORT"), workers: 1, helpers: 2, request_ms: 2_000, idle_ms: 4_000,

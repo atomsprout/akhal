@@ -129,6 +129,8 @@ priv struct Conn {
     /// It upgraded to WebSocket, and its messages go to route `ws_route`.
     ws: bool = false,
     ws_route: u64 = 0,
+    /// What its handler keeps from one message to the next.
+    kept: str = "",
     /// Its HTTP/2 state in `Worker.h2s`, from 1, or 0 for an HTTP/1.1 connection.
     h2: u32 = 0,
 }
@@ -296,6 +298,7 @@ priv fn Worker.flush<S>(mut w: Worker<S>, id: u64) -> bool needs { Native } {
 priv fn digest<S>(mut w: Worker<S>, id: u64, have: u64, own: bool) needs { Native } {
     w.c.ws = w.conns[id].ws
     w.c.ws_route = w.conns[id].ws_route
+    if w.c.ws { std.mem.swap(mut w.c.kept, mut w.conns[id].kept) }
     // A message of several frames belongs to its connection, not to the worker.
     w.c.msg_op = w.conns[id].msg_op
     w.c.dropping = w.conns[id].dropping
@@ -306,6 +309,7 @@ priv fn digest<S>(mut w: Worker<S>, id: u64, have: u64, own: bool) needs { Nativ
     let fed: Fed = feed(mut w.c, have, w.max_body)
     w.conns[id].ws = w.c.ws
     w.conns[id].ws_route = w.c.ws_route
+    if w.c.ws { std.mem.swap(mut w.c.kept, mut w.conns[id].kept); w.c.kept = "" }
     w.conns[id].msg_op = w.c.msg_op
     w.conns[id].dropping = w.c.dropping
     w.conns[id].msg_joined = w.c.msg_joined

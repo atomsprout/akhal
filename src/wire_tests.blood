@@ -299,4 +299,7 @@ test "a request that names the whole URL asks for the path in it" {
     assert same(origin_form("http://example.com"), "/")
     assert same(origin_form("/a/b?x=1"), "/a/b?x=1")
     assert same(origin_form("*"), "*")
+    assert same(origin_form("/go?to=https://example.com/x"), "/go?to=https://example.com/x")
+    assert same(origin_form("/https://example.com/x"), "/https://example.com/x")
+    assert same(origin_form("http://example.com?to=/x"), "/")
 }

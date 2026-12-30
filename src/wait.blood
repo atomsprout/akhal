@@ -15,7 +15,8 @@ priv const STREAM_RETRY_US: i64 = 10_000
 /// Runs `then` after `ms` milliseconds, on the same request, and answers with what it sets. The
 /// worker serves other requests meanwhile. Call it as the last thing in a handler: what the
 /// handler has set as body is dropped, unless it is a `stream`, status and headers are kept, and
-/// code after `c.next()` in middleware runs before the wait and not after it.
+/// code after `c.next()` in middleware runs before the wait and not after it. Middleware may wait as
+/// well, instead of calling `c.next()`: `then` calls it. The handler of a WebSocket's messages may not.
 pub fn Ctx.after<S>(mut c: Ctx<S>, ms: u64, then: fn(mut Ctx<S>)) {
     c.wait_ms = std.num.min(ms, MAX_WAIT_MS)
     c.then = .Some(then)
@@ -66,6 +67,8 @@ priv struct Parked {
     inflated: std.bytes.Bytes,
     unpacked: bool,
     route: u64,
+    step: u64,
+    stop: u64,
     params: [http.ParamSpan; 16],
     param_count: u64,
     code: u16,
@@ -126,7 +129,7 @@ priv fn lift<S>(mut c: Ctx<S>) -> Parked {
         chunked: std.mem.replace(mut c.chunked, std.bytes.Bytes.new()),
         inflated: if c.unpacked { std.mem.replace(mut c.inflated, std.bytes.Bytes.new()) } else { std.bytes.Bytes.new() },
         unpacked: c.unpacked,
-        route: c.route, params: c.params, param_count: c.param_count,
+        route: c.route, step: c.step, stop: c.stop, params: c.params, param_count: c.param_count,
         code: c.code, fields: std.mem.replace(mut c.fields, std.bytes.Bytes.new()),
         close: c.close, squeeze: c.squeeze, encoded: c.encoded,
         flow, kept: std.mem.replace(mut c.kept, ""),
@@ -151,8 +154,9 @@ priv fn go_on<S>(mut c: Ctx<S>, move p: Parked, then: fn(mut Ctx<S>)) needs { Na
     c.unpacked = p.unpacked
     c.flow = p.flow
     c.h2_stream = p.stream
-    // Nothing is left of the chain.
-    c.step = c.stop
+    // Middleware that waited has the rest of the chain before it.
+    c.step = p.step
+    c.stop = p.stop
     let Parked { chunked, inflated, fields, kept, reply, .. } = move p
     c.chunked = move chunked
     if c.unpacked { c.inflated = move inflated }
@@ -197,7 +201,7 @@ priv fn unfile<S>(mut w: Worker<S>, slot: u64) -> Parked needs { Native } {
     let empty: Parked = Parked {
         serial: w.parked[slot].serial, live: false, stream: 0, wire: std.bytes.Bytes.new(), ask: .Time, wait_ms: 0,
         reply: no_reply(), head: NO_HEAD, end: 0, body_from: 0, body_to: 0,
-        chunked: std.bytes.Bytes.new(), inflated: std.bytes.Bytes.new(), unpacked: false, route: 0,
+        chunked: std.bytes.Bytes.new(), inflated: std.bytes.Bytes.new(), unpacked: false, route: 0, step: 0, stop: 0,
         params: w.parked[slot].params, param_count: 0, code: 0, fields: std.bytes.Bytes.new(),
         close: false, squeeze: false, encoded: false, flow: .Whole, kept: "",
     }
@@ -242,7 +246,13 @@ priv fn resume<S>(mut w: Worker<S>, id: u64) -> bool needs { Native } {
     w.conns[id].parked = 0
     w.conns[id].due = false
     std.mem.swap(mut w.c.rx, mut w.conns[id].held)
+    w.c.ws = false
     go_on(mut w.c, move p, then)
+    if w.c.ws {
+        w.conns[id].ws = true
+        w.conns[id].ws_route = w.c.ws_route
+        w.conns[id].kept = std.mem.replace(mut w.c.kept, "")
+    }
     if w.c.then is .Some(_) {
         std.mem.swap(mut w.c.rx, mut w.conns[id].held)
         park(mut w, id)

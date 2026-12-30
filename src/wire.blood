@@ -146,6 +146,8 @@ priv fn reset<S>(mut c: Ctx<S>) {
 
 /// The path and query of a target that may name a scheme and an authority first.
 priv fn origin_form(target: [u8]) -> [u8] from { target } {
+    // A path may hold a whole URL of its own, as in `/fetch?url=https://example.com/`.
+    if target.len > 0 && target[0] == '/' { return target }
     let at: u64 = 0
     while at + 3 <= target.len {
         if target[at] == ':' { break }
@@ -153,9 +155,9 @@ priv fn origin_form(target: [u8]) -> [u8] from { target } {
     }
     if at + 3 > target.len || !same(target[at..at + 3], "://") { return target }
     let from: u64 = at + 3
-    while from < target.len && target[from] != '/' { from += 1 }
+    while from < target.len && target[from] != '/' && target[from] != '?' { from += 1 }
     // `http://host` alone asks for the root.
-    if from == target.len { return "/" }
+    if from == target.len || target[from] == '?' { return "/" }
     target[from..target.len]
 }
 
@@ -183,8 +185,6 @@ priv fn answer<S>(mut c: Ctx<S>) needs { Native } {
         if !allow.is_empty() { c.set("Allow", allow) }
         if status == 204 { c.code = 204 } else { c.text(status, http.reason(status)) }
     }
-    if status == 0 && c.table.is_ws[c.route] { upgrade(mut c); return }
-    if status == 0 && !c.table.roots[c.route].is_empty() { send_file(mut c); return }
     if status == 0 && c.table.is_rpc[c.route] { call(mut c); return }
     // A body the client compressed is inflated here, where the room it may take is this server's
     // to give, and not in the handler, which is handed what it asked to read.
@@ -203,6 +203,8 @@ priv fn answer<S>(mut c: Ctx<S>) needs { Native } {
     }
     c.step = c.table.starts[c.route]
     c.stop = c.table.starts[c.route + 1]
+    // The last of a WebSocket route's chain is for its messages, and not for the upgrade.
+    if c.table.is_ws[c.route] { c.stop -= 1 }
     c.next()
     settle_answer(mut c)
 }
@@ -211,6 +213,11 @@ priv fn answer<S>(mut c: Ctx<S>) needs { Native } {
 priv fn settle_answer<S>(mut c: Ctx<S>) needs { Native } {
     if !(c.flow is .Whole) { write_part(mut c) }
     else if c.then is .None {
+        // The middleware let through what Akhal answers itself.
+        if c.step > c.stop {
+            if c.table.is_ws[c.route] { upgrade(mut c); return }
+            if !c.table.roots[c.route].is_empty() { send_file(mut c) }
+        }
         if c.table.is_rpc[c.route] { grpc_frame(mut c) }
         write_response(mut c)
     }

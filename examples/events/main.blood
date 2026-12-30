@@ -1,0 +1,103 @@
+/// Things that go on after the first answer: `blood run events.main`, then open http://localhost:8080, or
+///
+///     curl -N localhost:8080/clock
+///     curl -N 'localhost:8080/story?words=20'
+///     curl 'localhost:8080/fetch?url=https://example.com/'
+///
+namespace events
+
+@derive(Copy)
+struct State {}
+
+const PAGE: str = r#"<!doctype html><meta charset="utf-8"><title>Live</title>
+<p>The time: <b id="t"></b></p><p><input id="say" placeholder="Say something"> <span id="said"></span></p>
+<script>
+new EventSource("/clock").addEventListener("tick", e => { t.textContent = e.data })
+const ws = new WebSocket(`ws://${location.host}/shout`)
+ws.onmessage = e => { said.textContent = e.data }
+say.oninput = () => ws.send(say.value)
+</script>"#
+
+fn page(mut c: akhal.Ctx<State>) { c.bytes(200, "text/html; charset=utf-8", PAGE) }
+
+/// Server-sent events: the time, every second, until the client leaves.
+fn clock(mut c: akhal.Ctx<State>) {
+    // Runs once for each event. Only the first time nothing is kept yet.
+    if c.kept().is_empty() {
+        c.set("Cache-Control", "no-store")
+        c.stream(200, "text/event-stream")
+        c.keep("begun")
+    }
+    c.event("tick", "${c.now()}")
+    c.again(1000)
+}
+
+/// A body written a word at a time, as a language model's answer would be.
+fn story(mut c: akhal.Ctx<State>) {
+    if c.kept().is_empty() { c.stream(200, "text/plain; charset=utf-8"); c.keep("0") }
+    let i: i64 = akhal.parse_i64(c.kept()) ?? 0
+    // No `again`: the body ends here.
+    if i >= std.num.min(c.query_i64("words") ?? 10, 1000) { c.write("the end.\n"); return }
+    c.write("word $i, ")
+    c.keep("${i + 1}")
+    c.again(50)
+}
+
+/// Runs for every message a client sends.
+fn shout(mut c: akhal.Ctx<State>) {
+    let text: str = std.text.from_utf8_lossy(c.message()).upper()
+    c.send_message(true, text)
+}
+
+/// Asks another server and says what came of it. The worker serves others meanwhile.
+///
+/// Only a few hosts may be asked. A server that fetches whatever it is told to can be told to fetch
+/// from its own network.
+fn fetch(mut c: akhal.Ctx<State>) {
+    let url: str = c.query("url") ?? ""
+    if !url.starts_with("https://example.com/") { c.text(403, "only https://example.com/\n"); return }
+    c.fetch(akhal.Fetch { url, headers: [("Accept", "text/html")], timeout_ms: 5000 }, fetched)
+}
+
+fn fetched(mut c: akhal.Ctx<State>) {
+    if c.reply_status() == 0 { let why: str = "no answer: ${c.reply_error()}\n"; c.text(502, why); return }
+    let said: str = "${c.reply_status()} ${c.reply_header("content-type") ?? "?"}, ${c.reply_body().len} bytes\n"
+    c.text(200, said)
+}
+
+fn app() -> akhal.Routes<State> {
+    let app: akhal.Routes<State> = akhal.routes()
+    app.get("/", page)
+    app.get("/clock", clock)
+    app.get("/story", story)
+    app.get("/fetch", fetch)
+    app.ws("/shout", shout)
+    app
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, akhal.Native } {
+        try { akhal.serve(State {}, app(), akhal.Options { port: 8080 })?; 0 } catch {
+            e => { std.sys.Stdio.eprintln("events: $e"); 1 },
+        }
+    }
+}
+
+test "a story is told in pieces" {
+    provide { akhal.Native } {
+        let c: akhal.Ctx<State> = akhal.build(State {}, app())?
+        let got: str = c.exchange("GET /story?words=2 HTTP/1.1\r\nHost: a\r\n\r\n")
+        assert got.contains("8\r\nword 0, \r\n8\r\nword 1, \r\n9\r\nthe end.\n\r\n0\r\n\r\n")
+    }
+}
+
+test "what another server says is passed on" {
+    provide { akhal.Native } {
+        let c: akhal.Ctx<State> = akhal.build(State {}, app())?
+        c.stub_reply(200, "hello")
+        assert c.exchange("GET /fetch?url=https://example.com/ HTTP/1.1\r\nHost: a\r\n\r\n").ends_with("200 ?, 5 bytes\n")
+        c.stub_reply(0, "timed out")
+        assert c.exchange("GET /fetch?url=https://example.com/ HTTP/1.1\r\nHost: a\r\n\r\n").ends_with("no answer: timed out\n")
+        assert c.exchange("GET /fetch?url=http://169.254.169.254/ HTTP/1.1\r\nHost: a\r\n\r\n").starts_with("HTTP/1.1 403 ")
+    }
+}

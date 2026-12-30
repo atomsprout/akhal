@@ -146,3 +146,45 @@ test "a body too large is read to its end, and answered, and the connection kept
     assert (app.out.view_of().to_str() ?? "").starts_with("HTTP/1.1 200")
   }
 }
+
+priv fn part_text(body: str, max: u64) -> str {
+    try {
+        let out: str = ""
+        for p in multipart_parts(body, "XX", max)? {
+            out.push("<${p.name}|${p.file}|${p.kind}|${std.text.from_utf8_lossy(std.bytes.of_str(body)[p.from..p.to])}>")
+        }
+        out
+    } catch {
+        Bodied.TooBig => "too big",
+        Bodied.Broken => "broken",
+        Bodied.Unknown => "unknown",
+    }
+}
+
+test "the parts of a multipart body are read" {
+    let field: str = "--XX\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\none\r\n"
+    let file: str = "--XX  \r\ncontent-disposition: form-data; filename=\"q\\\"x;name=no.txt\"; name=f\r\nContent-Type: text/plain\r\n\r\n\r\n-\r\n--X\r\n\r\n"
+    assert part_text("$field--XX--\r\n", 9) == "<a|||one>"
+    assert part_text("before\r\n$field${file}--XX--", 9) == "<a|||one><f|q\"x;name=no.txt|text/plain|\r\n-\r\n--X\r\n>"
+    assert part_text("--XX\r\n\r\nbare\r\n--XX\r\nContent-Disposition: form-data; name=\"e\"\r\n\r\n\r\n--XX--", 9) == "<|||bare><e|||>"
+    assert part_text("--XX--", 9) == ""
+    assert part_text("$field$field--XX--", 1) == "too big"
+    for bad in ["", "x", "--XX", "--XX\r\n", "--XX\r\n\r\n", "--XXx\r\n\r\na\r\n--XX--", "--XX\r\nA: b\r\n\r\nnever ends", "--XX\r\n\r\na\r\n--XX"] {
+        assert part_text(bad, 9) == "broken"
+    }
+}
+
+priv fn cookies(mut c: Ctx<u64>) {
+    let t: str = "${c.cookie("a") ?? "-"},${c.cookie("b") ?? "-"},${c.cookie("c") ?? "-"}"
+    c.text(200, t)
+}
+
+test "a cookie is found by its whole name" {
+    provide { Native } {
+        let r: Routes<u64> = routes()
+        r.get("/", cookies)
+        let c: Ctx<u64> = build(0, r)?
+        assert c.exchange("GET / HTTP/1.1\r\nHost: a\r\nCookie: aa=0; a=1=2;b=\"x y\" ; d\r\n\r\n").ends_with("1=2,x y,-")
+        assert c.exchange("GET / HTTP/1.1\r\nHost: a\r\n\r\n").ends_with("-,-,-")
+    }
+}

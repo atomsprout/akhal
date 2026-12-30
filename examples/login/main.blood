@@ -1,0 +1,146 @@
+/// Signing in, and routes only a signed-in user gets: `SECRET=$(openssl rand -hex 32) blood run login.main`,
+/// then
+///
+///     curl -c jar -d '{"name":"ada","password":"correct horse"}' localhost:8080/login
+///     curl -b jar localhost:8080/me
+///
+/// The session is a cookie that says who and until when, signed with `SECRET`, so that every worker can
+/// check it without asking anyone. A password is checked in a helper process, because a hash that is
+/// slow to guess is slow to check.
+namespace login
+
+/// How long a session lasts, in seconds.
+const SESSION: i64 = 8 * 60 * 60
+
+/// The key sessions are signed with. Every worker has the same copy.
+struct State { secret: str }
+
+@derive(std.Json)
+struct Login { name: str, password: str }
+
+fn sign_in(mut c: akhal.Ctx<State>) {
+    let body: Vec<u8> = c.body().to_vec()
+    // Checked here too, so that what is no login does not cost a helper its time.
+    let l: Login = try { c.json<State, Login>()? } catch {
+        std.json.Bad { .. } => { c.text(400, "expected {\"name\": \"...\", \"password\": \"...\"}\n"); return },
+    }
+    if l.name.contains("|") || l.password.len() > 1000 { c.text(400, "no such name or password\n"); return }
+    c.keep(l.name)
+    c.task("check", body, signed_in)
+}
+
+fn signed_in(mut c: akhal.Ctx<State>) {
+    if c.reply_status() != 200 { c.text(503, "try again later\n"); return }
+    // The same answer for a wrong name and a wrong password: which it was is nobody's business.
+    if std.text.from_utf8_lossy(c.reply_body()) != "yes" { c.text(401, "no such name or password\n"); return }
+    let session: str = seal(c.state.secret, c.kept(), c.now() + SESSION)
+    // Add `Secure` once the site is served over HTTPS.
+    c.set("Set-Cookie", "session=$session; Path=/; HttpOnly; SameSite=Lax; Max-Age=$SESSION")
+    c.text(200, "welcome\n")
+}
+
+fn sign_out(mut c: akhal.Ctx<State>) {
+    c.set("Set-Cookie", "session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0")
+    c.text(200, "goodbye\n")
+}
+
+/// Middleware: lets signed-in users through, with their name in `kept`.
+fn signed_in_only(mut c: akhal.Ctx<State>) {
+    let who: str = open(c.state.secret, c.cookie("session") ?? "", c.now()) ?? ""
+    if who.is_empty() { c.text(401, "sign in first\n"); return }
+    c.keep(who)
+    c.next()
+}
+
+fn me(mut c: akhal.Ctx<State>) { let who: str = c.kept(); c.text(200, "you are $who\n") }
+
+/// `name|until|signature`, in base64 that may stand in a cookie.
+fn seal(secret: str, name: str, until: i64) -> str {
+    let mac: str = std.enc.hex_str(std.crypto.hmac_sha256(secret, "$name|$until"))
+    std.enc.base64_str("$name|$until|$mac", .Url)
+}
+
+/// The name in a session, if we signed it and it has not run out.
+fn open(secret: str, session: str, now: i64) -> Option<str> {
+    let bytes: Vec<u8> = (try std.enc.base64_decode_vec(session, .Url)).ok()?
+    let parts: Vec<str> = std.text.from_utf8_lossy(bytes).split("|")
+    if parts.len() != 3 { return .None }
+    let want: str = std.enc.hex_str(std.crypto.hmac_sha256(secret, "${parts[0]}|${parts[1]}"))
+    // Compared without stopping at the first difference, which would tell how much of it is right.
+    if !std.crypto.ct_eq(want, parts[2]) { return .None }
+    if (akhal.parse_i64(parts[1]) ?? 0) < now { return .None }
+    .Some(parts[0].clone())
+}
+
+/// The one user there is, with the salt and the scrypt hash of `correct horse`. A real application
+/// has these in its database.
+const NAME: str = "ada"
+const SALT: str = "akhal-example-salt"
+const HASH: str = "82630f2d946ae03376ccbde75c231a3546fc3d20751c53133ea51954da9c4f0d"
+
+fn hash(password: str) -> str {
+    let h: Vec<u8> = (try std.crypto.scrypt(password, SALT, std.crypto.ScryptParams.interactive(), 32)).ok() ?? []
+    std.enc.hex_str(h)
+}
+
+layer Passwords: akhal.Tasks {
+    fn run(name: str, input: [u8]) -> Vec<u8> fails { akhal.TaskFailed } {
+        if name != "check" { fail akhal.TaskFailed { why: "no task $name" } }
+        let l: Login = try { std.json.decode_bytes<Login>(input)? } catch {
+            std.json.Bad { .. } => fail akhal.TaskFailed { why: "bad input" },
+        }
+        // Hashed for a wrong name as well, so that the time it takes does not tell the names apart.
+        let same: bool = std.crypto.ct_eq(hash(l.password), HASH)
+        std.bytes.of_str(if same && l.name == NAME { "yes" } else { "no" })
+    }
+}
+
+fn app() -> akhal.Routes<State> {
+    let app: akhal.Routes<State> = akhal.routes()
+    app.post("/login", sign_in)
+    app.post("/logout", sign_out)
+    app.wrap(signed_in_only)
+    app.get("/me", me)
+    app
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, akhal.Native, Passwords } {
+        let secret: str = std.sys.Env.var("SECRET") ?? ""
+        if secret.len() < 32 { std.sys.Stdio.eprintln("login: set SECRET to at least 32 characters"); return 1 }
+        try { akhal.serve_with_tasks(State { secret }, app(), akhal.Options { port: 8080, helpers: 2 })?; 0 } catch {
+            e => { std.sys.Stdio.eprintln("login: $e"); 1 },
+        }
+    }
+}
+
+test "a session opens with its own secret, whole and in time" {
+    let s: str = seal("secret", "ada", 1000)
+    assert open("secret", s, 999) == .Some("ada")
+    assert open("secret", s, 1001) is .None
+    assert open("other", s, 999) is .None
+    assert open("secret", "", 0) is .None
+    let forged: str = std.enc.base64_str("eve|1000|00", .Url)
+    assert open("secret", forged, 0) is .None
+}
+
+test "the password is checked" {
+    provide { Passwords } {
+        assert akhal.Tasks.run("check", "{\"name\":\"ada\",\"password\":\"correct horse\"}")? == std.bytes.of_str("yes")
+        assert akhal.Tasks.run("check", "{\"name\":\"ada\",\"password\":\"wrong\"}")? == std.bytes.of_str("no")
+        assert akhal.Tasks.run("check", "{\"name\":\"eve\",\"password\":\"correct horse\"}")? == std.bytes.of_str("no")
+    }
+}
+
+test "a signed-in user gets in, and others do not" {
+    provide { akhal.Native } {
+        let c: akhal.Ctx<State> = akhal.build(State { secret: "s" }, app())?
+        assert c.exchange("GET /me HTTP/1.1\r\nHost: a\r\n\r\n").starts_with("HTTP/1.1 401 ")
+        c.stub_reply(200, "yes")
+        let body: str = "{\"name\":\"ada\",\"password\":\"x\"}"
+        let got: str = c.exchange("POST /login HTTP/1.1\r\nHost: a\r\nContent-Length: ${body.len()}\r\n\r\n$body")
+        let from: u64 = (got.find("session=") ?? 0) + 8
+        let session: str = got[from..got.find("; Path") ?? from].clone()
+        assert c.exchange("GET /me HTTP/1.1\r\nHost: a\r\nCookie: session=$session\r\n\r\n").ends_with("you are ada\n")
+    }
+}

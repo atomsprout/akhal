@@ -1,0 +1,6 @@
+/// Server-sent events, a WebSocket and a request to another server, with a page that shows them.
+Package {
+    name: "events"
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Env]
+    deps: [Dep { name: "akhal", allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }]
+}

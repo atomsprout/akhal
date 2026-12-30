@@ -24,6 +24,9 @@ priv struct Kept {
 ///
 /// A path may hold letters, digits, `.`, `-`, `_` and `/` alone, and no segment of it may be `.`
 /// or `..`: anything else is refused with 404, so nothing outside `root` is ever opened.
+///
+/// The middleware around the route runs first, and the file is sent once all of it has called
+/// `c.next()`. The headers it sets are sent with the file; a status or a body is not.
 pub fn Routes.files<S>(mut r: Routes<S>, prefix: str, root: str) {
     // Akhal answers the route itself, so the chain is the middleware and no handler.
     let chain: Vec<fn(mut Ctx<S>)> = r.layers.clone()
@@ -82,7 +85,7 @@ priv fn kind_of(name: [u8]) -> str {
 /// Answers from the route's directory, or with 404.
 priv fn send_file<S>(mut c: Ctx<S>) needs { Native } {
     let name: [u8] = c.raw_param("file") ?? c.rx.view_range(0, 0)
-    if !plain_path(name) { c.text(404, "not found"); write_response(mut c); return }
+    if !plain_path(name) { c.text(404, "not found"); return }
     let base: std.bytes.Bytes = std.bytes.Bytes.new()
     base.push_str(c.table.roots[c.route])
     if !c.table.roots[c.route].ends_with("/") { base.push_byte('/') }
@@ -93,12 +96,12 @@ priv fn send_file<S>(mut c: Ctx<S>) needs { Native } {
     let accepts: str = c.header("accept-encoding") ?? ""
     if takes(accepts, "br") && open_file(mut c, base, ".br") { encoding = "br" }
     else if takes(accepts, "gzip") && open_file(mut c, base, ".gz") { encoding = "gzip" }
-    else if !open_file(mut c, base, "") { c.text(404, "not found"); write_response(mut c); return }
+    else if !open_file(mut c, base, "") { c.text(404, "not found"); return }
     c.kind = kind
     if !encoding.is_empty() { c.set("Content-Encoding", encoding) }
-    c.set("Vary", "Accept-Encoding")
+    // `compress` says it as well when it has something to compress.
+    if c.encoded || !c.squeeze || !compressible(c.kind) { c.set("Vary", "Accept-Encoding") }
     c.code = 200
-    write_response(mut c)
 }
 
 /// Reads `base` with `suffix` into the response body, from what the worker kept where it can.
