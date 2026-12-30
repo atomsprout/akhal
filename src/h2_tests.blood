@@ -283,3 +283,26 @@ test "a call that is not gRPC is refused" {
         assert same(bytes[span[0] + 2..span[0] + 5], "415")
     }
 }
+
+test "a field block that never ends is cut off" {
+    provide { Native } {
+        let c: Ctx<u64> = h2_app()?
+        let wire: std.bytes.Bytes = std.bytes.Bytes.new()
+        wire.push_str(H2_PREFACE)
+        let block: std.bytes.Bytes = get_block("/one")
+        let open: std.bytes.Bytes = a_frame(H2_HEADERS, 0, 1, block.view_range(0, block.len()))
+        wire.push_bytes(open.view_range(0, open.len()))
+        // CONTINUATION frames that never carry END_HEADERS, as the flood sends them.
+        let filler: std.bytes.Bytes = std.bytes.Bytes.new()
+        for _i in 0..FRAME_BYTES { filler.push_byte(0) }
+        for _i in 0..8u64 {
+            let more: std.bytes.Bytes = a_frame(H2_CONTINUATION, 0, 1, filler.view_range(0, FRAME_BYTES))
+            wire.push_bytes(more.view_range(0, more.len()))
+        }
+        let out: std.bytes.Bytes = on_h2(mut c, wire.view_range(0, wire.len()))
+        let bytes: [u8] = out.view_range(0, out.len())
+        let span: Vec<u64> = load_at(bytes, H2_GOAWAY.to_u64())
+        assert span[1] > span[0]
+        assert read_u32(bytes, span[0] + 4) == ENHANCE_YOUR_CALM
+    }
+}

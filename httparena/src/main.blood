@@ -154,7 +154,17 @@ pub fn main() -> u8 {
             tls_port: 8081,
             // 8082 takes cleartext HTTP/2, which needs no setting of its own, and 8443 offers
             // HTTP/2 in the TLS handshake.
-            listen: [akhal.Listen { port: 8082 }, akhal.Listen { port: 8443, tls: true, h2: true }],
+            listen: [
+            akhal.Listen { port: 8082 },
+            akhal.Listen { port: 8443, tls: true, h2: true },
+            // The TLS section's own listener, over a pair it may replace while this runs.
+            akhal.Listen {
+                port: 9000,
+                tls: true,
+                cert: std.sys.Env.var("TLS_ROTATE_CERT") ?? "/certs-tls/server.crt",
+                key: std.sys.Env.var("TLS_ROTATE_KEY") ?? "/certs-tls/server.key",
+            },
+        ],
             cert: std.sys.Env.var("TLS_CERT") ?? "/certs/server.crt",
             key: std.sys.Env.var("TLS_KEY") ?? "/certs/server.key",
         }

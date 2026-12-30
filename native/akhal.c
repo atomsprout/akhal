@@ -203,6 +203,33 @@ uint64_t akhal_tls_new(const char *cert, const char *key, int32_t with_h2) {
     return (uint64_t)(uintptr_t)ctx;
 }
 
+// A listener whose certificate may be replaced under it reads the pair again at every handshake,
+// so a renewed certificate is served without a restart.
+struct akhal_pair { char cert[4096]; char key[4096]; };
+
+static int load_pair(SSL *ssl, void *arg) {
+    struct akhal_pair *pair = arg;
+    if (SSL_use_certificate_chain_file(ssl, pair->cert) != 1 ||
+        SSL_use_PrivateKey_file(ssl, pair->key, SSL_FILETYPE_PEM) != 1) {
+        ERR_clear_error();
+        return 0;
+    }
+    return 1;
+}
+
+uint64_t akhal_tls_rotating(uint64_t ctx, const char *cert, const char *key) {
+    SSL_CTX *c = (SSL_CTX *)(uintptr_t)ctx;
+    struct akhal_pair *pair = calloc(1, sizeof *pair);
+    if (!pair || strlen(cert) >= sizeof pair->cert || strlen(key) >= sizeof pair->key) {
+        free(pair);
+        return 0;
+    }
+    memcpy(pair->cert, cert, strlen(cert));
+    memcpy(pair->key, key, strlen(key));
+    SSL_CTX_set_cert_cb(c, load_pair, pair);
+    return ctx;
+}
+
 uint64_t akhal_tls_open(uint64_t ctx, int32_t fd) {
     SSL *ssl = SSL_new((SSL_CTX *)(uintptr_t)ctx);
     if (!ssl) return 0;

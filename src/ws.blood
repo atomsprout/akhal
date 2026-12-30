@@ -20,6 +20,7 @@ priv const CONTROL_BYTES: u64 = 125
 priv const CLOSE_PROTOCOL: u64 = 1002
 priv const CLOSE_TOO_BIG: u64 = 1009
 priv const CLOSE_NORMAL: u64 = 1000
+priv const CLOSE_BAD_DATA: u64 = 1007
 
 /// Registers `handler` for WebSocket messages on `path`. Akhal answers the upgrade itself, so the
 /// middleware around the route does not run; `handler` runs once for each message that arrives,
@@ -138,7 +139,7 @@ priv fn push_close(mut out: std.bytes.Bytes, code: u64) {
 
 /// What one frame's header says, once all of it has arrived.
 @derive(Copy)
-priv struct Frame { op: u8, fin: bool, from: u64, to: u64, mask: u64 }
+priv struct Frame { op: u8, fin: bool, rsv: bool, from: u64, to: u64, mask: u64 }
 
 /// Reads the frame starting at `at`. `.None` while the whole of it has not arrived.
 priv fn read_frame(bytes: [u8], at: u64, have: u64) -> Option<Frame> {
@@ -169,7 +170,8 @@ priv fn read_frame(bytes: [u8], at: u64, have: u64) -> Option<Frame> {
         // Marked by the high bit, which a real key does not reach.
         1 << 32
     }
-    .Some(Frame { op: first & 0x0f, fin: first & 0x80 != 0, from, to: from + n, mask })
+    .Some(Frame { op: first & 0x0f, fin: first & 0x80 != 0, rsv: first & 0x70 != 0,
+                  from, to: from + n, mask })
 }
 
 /// Unmasks all of `payload` in place with `mask`.
@@ -179,6 +181,20 @@ priv fn unmask(mut payload: [u8], mask: u64) {
 }
 
 /// Answers the WebSocket frames in `c.rx[0..have]`, as `feed` does for requests.
+/// The close codes a client may send: the ones RFC 6455 gives an endpoint, and the ranges left to
+/// libraries and applications.
+priv fn close_code_ok(code: u64) -> bool {
+    (code >= 1000 && code <= 1003) || (code >= 1007 && code <= 1011) || (code >= 3000 && code <= 4999)
+}
+
+/// Whether `bytes` is text, which a text message and a close reason both have to be.
+priv fn is_utf8(bytes: [u8]) -> bool {
+    match (try std.text.from_utf8_slice(bytes)).ok() {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
 priv fn feed_ws<S>(mut c: Ctx<S>, have: u64, max_body: u64) -> Fed needs { Native } {
     let at: u64 = 0
     while at < have {
@@ -186,6 +202,11 @@ priv fn feed_ws<S>(mut c: Ctx<S>, have: u64, max_body: u64) -> Fed needs { Nativ
         let f: Frame = match read_frame(c.rx.view_range(0, have), at, have) {
             .Some(frame) => frame,
             .None => break,
+        }
+        if f.rsv {
+            // No extension was agreed, so the reserved bits mean nothing and must be zero.
+            push_close(mut c.out, CLOSE_PROTOCOL)
+            return Fed { used: have, after: .Close }
         }
         if f.mask > 0xffff_ffff {
             // Every frame from a client is masked.
@@ -198,10 +219,17 @@ priv fn feed_ws<S>(mut c: Ctx<S>, have: u64, max_body: u64) -> Fed needs { Nativ
         }
         unmask(mut c.rx.slice_mut(f.from, f.to), f.mask)
         if f.op == OP_CLOSE {
-            let code: u64 = if f.to - f.from >= 2 {
-                (c.rx.view_range(f.from, f.to)[0].to_u64() << 8) | c.rx.view_range(f.from, f.to)[1].to_u64()
+            let load: [u8] = c.rx.view_range(f.from, f.to)
+            let code: u64 = if load.len >= 2 {
+                (load[0].to_u64() << 8) | load[1].to_u64()
             } else {
                 CLOSE_NORMAL
+            }
+            // A close of one byte says nothing, a code outside the ranges the registry leaves open
+            // is not a code, and the reason that follows is text.
+            if load.len == 1 || !close_code_ok(code) || !is_utf8(load[std.num.min(2, load.len)..load.len]) {
+                push_close(mut c.out, CLOSE_PROTOCOL)
+                return Fed { used: have, after: .Close }
             }
             push_close(mut c.out, code)
             return Fed { used: have, after: .Close }
@@ -216,11 +244,21 @@ priv fn feed_ws<S>(mut c: Ctx<S>, have: u64, max_body: u64) -> Fed needs { Nativ
             push_close(mut c.out, CLOSE_PROTOCOL)
             return Fed { used: have, after: .Close }
         }
+        // A frame that follows the first of a message carries no opcode of its own, and one that
+        // opens a message cannot arrive while another is still open.
+        if (f.op == OP_GOON) == !c.msg_joined {
+            push_close(mut c.out, CLOSE_PROTOCOL)
+            return Fed { used: have, after: .Close }
+        }
         // A message of one frame is read where it lies; a fragmented one is joined in `msg`.
         if f.op != OP_GOON && f.fin && !c.msg_joined {
             c.msg_op = f.op
             c.msg_from = f.from
             c.msg_to = f.to
+            if f.op == OP_TEXT && !is_utf8(c.rx.view_range(f.from, f.to)) {
+                push_close(mut c.out, CLOSE_BAD_DATA)
+                return Fed { used: have, after: .Close }
+            }
             call_ws(mut c)
         } else {
             if f.op != OP_GOON { c.msg_op = f.op; c.msg.clear(); c.msg_joined = true }
@@ -235,6 +273,10 @@ priv fn feed_ws<S>(mut c: Ctx<S>, have: u64, max_body: u64) -> Fed needs { Nativ
             c.msg.push_bytes(c.rx.view_range(f.from, f.to))
             if f.fin {
                 c.msg_to = c.msg.len()
+                if c.msg_op == OP_TEXT && !is_utf8(c.msg.view_range(0, c.msg.len())) {
+                    push_close(mut c.out, CLOSE_BAD_DATA)
+                    return Fed { used: have, after: .Close }
+                }
                 call_ws(mut c)
                 c.msg_joined = false
                 c.msg.clear()

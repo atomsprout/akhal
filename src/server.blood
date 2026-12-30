@@ -39,6 +39,10 @@ pub struct Listen {
     pub port: u16,
     pub tls: bool = false,
     pub h2: bool = false,
+    /// A certificate of this listener's own, read again at every handshake, so that replacing the
+    /// files serves the new certificate without a restart. Both or neither.
+    pub cert: str = "",
+    pub key: str = "",
 }
 
 @derive(Show)
@@ -392,11 +396,20 @@ priv fn work<S>(move c: Ctx<S>, move on: Vec<Door>, o: Options) needs { Native }
 
 /// The TLS of the sealed ports, with HTTP/2 offered in the handshake or without it.
 priv fn tls_context(o: Options, with_h2: bool) -> u64 needs { Native } fails { ServeError } {
+    pair_context(o.cert, o.key, with_h2, false)?
+}
+
+/// An SSL context over one certificate pair. With `rotating`, the files are read again at every
+/// handshake rather than once here.
+priv fn pair_context(cert: str, key: str, with_h2: bool, rotating: bool) -> u64
+    needs { Native } fails { ServeError } {
     let tls: u64 = 0
     provide { std.mem.Arena } {
         try {
-            tls = Native.tls_new(std.ffi.CStr.from_str(o.cert)?, std.ffi.CStr.from_str(o.key)?,
-                                 if with_h2 { 1 } else { 0 })
+            let c: std.ffi.CStr = std.ffi.CStr.from_str(cert)?
+            let k: std.ffi.CStr = std.ffi.CStr.from_str(key)?
+            tls = Native.tls_new(c, k, if with_h2 { 1 } else { 0 })
+            if tls != 0 && rotating { tls = Native.tls_rotating(tls, c, k) }
         } catch { std.Malformed { .. } => fail .Certificate }
     }
     if tls == 0 { fail .Certificate }
@@ -430,6 +443,12 @@ pub fn serve<S>(move state: S, r: Routes<S>, o: Options = Options {}) needs { Na
     for l in o.listen { if l.tls && !l.h2 { plain = true } }
     if plain { tls = tls_context(o, false)? }
     if wants_h2 { tls_h2 = tls_context(o, true)? }
+    // A listener that brings its own pair gets a context of its own, which reads the files again
+    // at every handshake.
+    let own: Vec<u64> = []
+    for l in o.listen {
+        own.push(if l.tls && !l.cert.is_empty() { pair_context(l.cert, l.key, l.h2, true)? } else { 0 })
+    }
     let count: u64 = if o.workers == 0 { Native.cpus().to_u64() } else { o.workers }
     // The supervisor keeps every listener open, so a connection that arrives while a worker is
     // being replaced waits for the new one.
@@ -437,9 +456,12 @@ pub fn serve<S>(move state: S, r: Routes<S>, o: Options = Options {}) needs { Na
     for _i in 0..count {
         let doors: Vec<Door> = [Door { fd: listener(o.host, o.port, o.backlog)?, tls: 0 }]
         if o.tls_port != 0 { doors.push(Door { fd: listener(o.host, o.tls_port, o.backlog)?, tls }) }
+        let at: u64 = 0
         for l in o.listen {
             if doors.len() >= MAX_DOORS.to_u64() { fail .Address }
-            let sealed: u64 = if !l.tls { 0 } else if l.h2 { tls_h2 } else { tls }
+            let sealed: u64 = if !l.tls { 0 } else if own[at] != 0 { own[at] }
+                else if l.h2 { tls_h2 } else { tls }
+            at += 1
             doors.push(Door { fd: listener(o.host, l.port, o.backlog)?, tls: sealed })
         }
         on.push(move doors)

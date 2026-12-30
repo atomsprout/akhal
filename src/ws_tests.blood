@@ -142,3 +142,70 @@ test "half a frame waits for the rest" {
         assert on_wire(mut c, whole) == [0x81u8, 5, 'h', 'e', 'l', 'l', 'o']
     }
 }
+
+/// What a connection that was closed says: the frame Akhal sends and the code in it.
+priv fn closed_with(out: Vec<u8>, code: u64) -> bool {
+    out.len() >= 4 && out[0] == 0x88 && out[2] == (code >> 8).to_u8() && out[3] == code.to_u8()
+}
+
+priv fn ws_after_upgrade() -> Ctx<u64> needs { Native } fails { http.RouteConflict } {
+    let c: Ctx<u64> = ws_app()?
+    let _ = c.exchange(UPGRADE)
+    c
+}
+
+test "a frame with a reserved bit set is refused" {
+    provide { Native } {
+        let c: Ctx<u64> = ws_after_upgrade()?
+        let frame: Vec<u8> = client_frame(0x1, true, "a")
+        frame[0] = frame[0] | 0x40
+        assert closed_with(on_wire(mut c, frame), 1002)
+    }
+}
+
+test "text that is not UTF-8 ends the connection" {
+    provide { Native } {
+        let c: Ctx<u64> = ws_after_upgrade()?
+        // 0xfe starts no sequence of UTF-8.
+        assert closed_with(on_wire(mut c, client_frame(0x1, true, [0xfe, 0xff])), 1007)
+        // The same bytes as a binary message are a message like any other.
+        let b: Ctx<u64> = ws_after_upgrade()?
+        assert on_wire(mut b, client_frame(0x2, true, [0xfe, 0xff])) == [0x82u8, 2, 0xfe, 0xff]
+    }
+}
+
+test "a close with a code no client may send is refused" {
+    provide { Native } {
+        for code in [0u64, 999, 1004, 1005, 1006, 1016, 1100, 2000, 2999] {
+            let c: Ctx<u64> = ws_after_upgrade()?
+            let load: Vec<u8> = [(code >> 8).to_u8(), code.to_u8()]
+            assert closed_with(on_wire(mut c, client_frame(0x8, true, load)), 1002)
+        }
+        for code in [1000u64, 1001, 1003, 1011, 3000, 4999] {
+            let c: Ctx<u64> = ws_after_upgrade()?
+            let load: Vec<u8> = [(code >> 8).to_u8(), code.to_u8()]
+            assert closed_with(on_wire(mut c, client_frame(0x8, true, load)), code)
+        }
+    }
+}
+
+test "a close of one byte, or with a reason that is not text, is refused" {
+    provide { Native } {
+        let c: Ctx<u64> = ws_after_upgrade()?
+        assert closed_with(on_wire(mut c, client_frame(0x8, true, [3])), 1002)
+        let d: Ctx<u64> = ws_after_upgrade()?
+        assert closed_with(on_wire(mut d, client_frame(0x8, true, [0x03, 0xe8, 0xfe])), 1002)
+    }
+}
+
+test "a message cannot open while another is still open" {
+    provide { Native } {
+        let c: Ctx<u64> = ws_after_upgrade()?
+        let wire: Vec<u8> = client_frame(0x1, false, "a")
+        for b in client_frame(0x1, true, "b") { wire.push(b) }
+        assert closed_with(on_wire(mut c, wire), 1002)
+        // A frame that goes on with no message open is refused the same way.
+        let d: Ctx<u64> = ws_after_upgrade()?
+        assert closed_with(on_wire(mut d, client_frame(0x0, true, "a")), 1002)
+    }
+}

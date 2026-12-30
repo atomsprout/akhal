@@ -28,6 +28,7 @@ pub extern service Native {
     priv fn tls_goodbye(ssl: u64) = "akhal_tls_goodbye"
     priv fn ring_take(ring: u64, slot: u32, mut out: [u8]) = "akhal_ring_take"
     priv fn gzip(body: [u8], mut out: [u8]) -> i64 = "akhal_gzip"
+    priv fn tls_rotating(ctx: u64, cert: std.ffi.CStr, key: std.ffi.CStr) -> u64 = "akhal_tls_rotating"
     priv fn file_stat(path: std.ffi.CStr, mut stamp: [i64]) -> i64 = "akhal_file_stat"
     priv fn file_read(path: std.ffi.CStr, mut out: [u8]) -> i64 = "akhal_file_read"
     priv fn now_us() -> i64 = "akhal_now_us"
