@@ -228,3 +228,12 @@ html.light .menu-title::before {
     border-inline-start: 3px solid var(--quote-border);
     border-radius: 0 4px 4px 0;
 }
+
+/* The guide's title leads back to the first page of the site. */
+.menu-title-home,
+.menu-title-home:link,
+.menu-title-home:visited {
+    color: inherit;
+    text-decoration: none;
+}
+.menu-title-home:hover { color: var(--akhal-gold-bright, #f3d68f); }

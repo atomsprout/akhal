@@ -92,6 +92,7 @@ priv fn refuse<S>(mut c: Ctx<S>, status: u16) needs { Native } {
 }
 
 priv fn reset<S>(mut c: Ctx<S>) {
+    c.trailers.clear()
     c.code = 200
     c.kind = ""
     c.fields.clear()
@@ -123,6 +124,7 @@ priv fn answer<S>(mut c: Ctx<S>) needs { Native } {
     }
     if status == 0 && c.table.is_ws[c.route] { upgrade(mut c); return }
     if status == 0 && !c.table.roots[c.route].is_empty() { send_file(mut c); return }
+    if status == 0 && c.table.is_rpc[c.route] { call(mut c); return }
     c.step = c.table.starts[c.route]
     c.stop = c.table.starts[c.route + 1]
     c.next()

@@ -8,3 +8,5 @@ cp README.md LICENSE site/src/
 cp docs/ROADMAP.md site/src/docs/
 cp httparena/README.md site/src/httparena/
 mdbook build site
+# The guide is a part of the site, not all of it: the first page is site/home.
+cp site/home/index.html site/home/styles.css site/home/favicon.svg site/out/

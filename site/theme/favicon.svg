@@ -8,10 +8,10 @@
       <stop offset="1" stop-color="#b26a2c"/>
     </linearGradient>
   </defs>
-  <path d="M28 78 A 26 28 0 1 1 72 78" fill="none" stroke="url(#g)" stroke-width="14"
-        stroke-linecap="round"/>
+  <path d="M27 84 L27 53 A 23 23 0 1 1 73 53 L73 84" fill="none" stroke="url(#g)" stroke-width="14"
+        stroke-linecap="round" stroke-linejoin="round"/>
   <g fill="#16120d">
-    <circle cx="26" cy="62" r="2.6"/><circle cx="30" cy="48" r="2.6"/><circle cx="38" cy="36" r="2.6"/>
-    <circle cx="74" cy="62" r="2.6"/><circle cx="70" cy="48" r="2.6"/><circle cx="62" cy="36" r="2.6"/>
+    <circle cx="27" cy="74" r="2.6"/><circle cx="27" cy="56" r="2.6"/><circle cx="36" cy="38" r="2.6"/>
+    <circle cx="73" cy="74" r="2.6"/><circle cx="73" cy="56" r="2.6"/><circle cx="64" cy="38" r="2.6"/>
   </g>
 </svg>

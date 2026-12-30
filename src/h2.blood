@@ -52,6 +52,8 @@ priv struct Stream {
     owing: bool,
     at: u64,
     answer: std.bytes.Bytes,
+    /// The fields that end the stream, after the body; gRPC sends its status in them.
+    trailers: std.bytes.Bytes,
 }
 
 priv const NO_LENGTH: u64 = 0xffff_ffff_ffff_ffff
@@ -144,6 +146,7 @@ priv fn h2_stream_slot(mut h: H2, id: u32) -> u64 {
     h.streams.push(Stream {
         id, head: std.bytes.Bytes.new(), body: std.bytes.Bytes.new(), length: NO_LENGTH,
         window: h.window_init, owing: false, at: 0, answer: std.bytes.Bytes.new(),
+        trailers: std.bytes.Bytes.new(),
     })
     h.streams.len() - 1
 }
@@ -296,19 +299,25 @@ priv fn h2_answer<S>(mut c: Ctx<S>, id: u32) needs { Native } {
         put_field(mut fields, 8, digits.view_range(0, digits.len()))
     }
     let bare: bool = c.code == 204 || c.code == 304
+    let ends: bool = c.trailers.is_empty()
     if !bare {
         if !c.kind.is_empty() { put_field(mut fields, 31, c.kind) }
-        let length: std.bytes.Bytes = std.bytes.Bytes.new()
-        length.push_u64(c.out_body.len())
-        put_field(mut fields, 28, length.view_range(0, length.len()))
+        // An answer that ends in trailers has no length to give: gRPC sends none.
+        if ends {
+            let length: std.bytes.Bytes = std.bytes.Bytes.new()
+            length.push_u64(c.out_body.len())
+            put_field(mut fields, 28, length.view_range(0, length.len()))
+        }
     }
     // `date` is the one field Akhal always sends; the rest are the handler's own lines.
     put_field(mut fields, 33, c.date[6..c.date.len - 2])
     put_lines(mut fields, c.fields.view_range(0, c.fields.len()))
     let empty: bool = bare || c.head.method is .Head || c.out_body.is_empty()
-    frame(mut c.out, fields.len(), H2_HEADERS, END_HEADERS | (if empty { END_STREAM } else { 0 }), id)
+    frame(mut c.out, fields.len(), H2_HEADERS, END_HEADERS | (if empty && ends { END_STREAM } else { 0 }), id)
     c.out.push_bytes(fields.view_range(0, fields.len()))
-    if empty { h2_drop_stream(mut c.h2, id); return }
+    if empty && ends { h2_drop_stream(mut c.h2, id); return }
+    c.h2.streams[slot].trailers.clear()
+    put_lines(mut c.h2.streams[slot].trailers, c.trailers.view_range(0, c.trailers.len()))
     c.h2.streams[slot].owing = true
     c.h2.streams[slot].at = 0
     c.h2.streams[slot].answer = std.mem.replace(mut c.out_body, std.bytes.Bytes.new())
@@ -346,9 +355,12 @@ priv fn h2_pump<S>(mut c: Ctx<S>) {
             let left: u64 = c.h2.streams[i].answer.len() - c.h2.streams[i].at
             let room: i64 = std.num.min(c.h2.window, c.h2.streams[i].window)
             if room <= 0 { break }
+            if left == 0 { break }
             let n: u64 = std.num.min(std.num.min(left, room.to_u64()), c.h2.frame_max)
             let last: bool = n == left
-            frame(mut c.out, n, H2_DATA, if last { END_STREAM } else { 0 }, id)
+            // Where trailers follow, they end the stream and the body does not.
+            let ends: bool = last && c.h2.streams[i].trailers.is_empty()
+            frame(mut c.out, n, H2_DATA, if ends { END_STREAM } else { 0 }, id)
             let from: u64 = c.h2.streams[i].at
             c.out.push_bytes(c.h2.streams[i].answer.view_range(from, from + n))
             c.h2.streams[i].at += n
@@ -357,6 +369,12 @@ priv fn h2_pump<S>(mut c: Ctx<S>) {
             if last { break }
         }
         if c.h2.streams[i].at == c.h2.streams[i].answer.len() {
+            // The trailers end the stream, where there are any.
+            if !c.h2.streams[i].trailers.is_empty() {
+                let n: u64 = c.h2.streams[i].trailers.len()
+                frame(mut c.out, n, H2_HEADERS, END_HEADERS | END_STREAM, id)
+                c.out.push_bytes(c.h2.streams[i].trailers.view_range(0, n))
+            }
             let _ = try { c.h2.streams.swap_remove(i)? }
             continue
         }

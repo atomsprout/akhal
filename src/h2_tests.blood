@@ -206,3 +206,80 @@ test "a request split across reads waits for the rest" {
         assert load_of(out.view_range(0, out.len()), H2_DATA.to_u64()) == "5"
     }
 }
+
+priv fn get_sum(mut c: Ctx<u64>) {
+    let a: i64 = c.field_i64(1) ?? 0
+    let b: i64 = c.field_i64(2) ?? 0
+    c.put_i64(1, a + b)
+}
+
+priv fn rpc_app() -> Ctx<u64> fails { http.RouteConflict } {
+    let r: Routes<u64> = routes()
+    r.rpc("/benchmark.BenchmarkService/GetSum", get_sum)
+    build(0u64, r)?
+}
+
+/// A unary call: the field block, then the message in its gRPC frame.
+priv fn a_call(a: i64, b: i64, kind: str) -> std.bytes.Bytes {
+    let message: std.bytes.Bytes = std.bytes.Bytes.new()
+    put_key(mut message, 1, VARINT)
+    put_varint(mut message, a.to_u64())
+    put_key(mut message, 2, VARINT)
+    put_varint(mut message, b.to_u64())
+    let load: std.bytes.Bytes = std.bytes.Bytes.new()
+    load.push_byte(0)
+    for shift in [24u64, 16, 8, 0] { load.push_byte((message.len() >> shift).to_u8()) }
+    load.push_bytes(message.view_range(0, message.len()))
+
+    let wire: std.bytes.Bytes = std.bytes.Bytes.new()
+    wire.push_str(H2_PREFACE)
+    let block: std.bytes.Bytes = a_block([[":method", "POST"], [":scheme", "http"],
+                                          [":authority", "a"],
+                                          [":path", "/benchmark.BenchmarkService/GetSum"],
+                                          ["content-type", kind.clone()], ["te", "trailers"]])
+    let h: std.bytes.Bytes = a_frame(H2_HEADERS, END_HEADERS, 1, block.view_range(0, block.len()))
+    wire.push_bytes(h.view_range(0, h.len()))
+    let d: std.bytes.Bytes = a_frame(H2_DATA, END_STREAM, 1, load.view_range(0, load.len()))
+    wire.push_bytes(d.view_range(0, d.len()))
+    wire
+}
+
+test "a unary gRPC call is answered with its sum and the trailers" {
+    provide { Native } {
+        let c: Ctx<u64> = rpc_app()?
+        let wire: std.bytes.Bytes = a_call(107, 538, "application/grpc".clone())
+        let out: std.bytes.Bytes = on_h2(mut c, wire.view_range(0, wire.len()))
+        let bytes: [u8] = out.view_range(0, out.len())
+        let seen: Vec<Vec<u64>> = []
+        for f in frames_of(bytes) {
+            // The window given back for the call's own bytes is not part of the answer.
+            if f[2] == 1 && (f[0] == H2_HEADERS.to_u64() || f[0] == H2_DATA.to_u64()) {
+                seen.push(f.clone())
+            }
+        }
+        // The fields, the message, and the trailers that end the stream.
+        assert seen.len() == 3
+        assert seen[0][0] == H2_HEADERS.to_u64() && seen[0][1] == END_HEADERS.to_u64()
+        assert seen[1][0] == H2_DATA.to_u64() && seen[1][1] == 0
+        assert seen[2][0] == H2_HEADERS.to_u64()
+        assert seen[2][1] == (END_HEADERS | END_STREAM).to_u64()
+        // The answer is a five-byte frame and then field 1, the sum.
+        let message: [u8] = bytes[seen[1][4]..seen[1][4] + seen[1][3]]
+        assert message[0] == 0 && message[4].to_u64() == message.len - 5
+        let span: Vec<u64> = proto_at(message[5..message.len], 1)
+        assert varint_of(message[5..message.len], span[0], span[1]) == 645
+    }
+}
+
+test "a call that is not gRPC is refused" {
+    provide { Native } {
+        let c: Ctx<u64> = rpc_app()?
+        let wire: std.bytes.Bytes = a_call(1, 2, "text/plain".clone())
+        let out: std.bytes.Bytes = on_h2(mut c, wire.view_range(0, wire.len()))
+        let bytes: [u8] = out.view_range(0, out.len())
+        let span: Vec<u64> = load_at(bytes, H2_HEADERS.to_u64())
+        // 415 has no entry of its own, so it is spelled out after the name's index.
+        assert bytes[span[0]] == 0x08
+        assert same(bytes[span[0] + 2..span[0] + 5], "415")
+    }
+}

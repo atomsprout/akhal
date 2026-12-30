@@ -23,6 +23,13 @@ fn trap(mut c: akhal.Ctx<State>) {
     c.set_status(none[at])
 }
 
+/// The unary gRPC method of HttpArena's benchmark.proto.
+fn get_sum(mut c: akhal.Ctx<State>) {
+    let a: i64 = c.field_i64(1) ?? 0
+    let b: i64 = c.field_i64(2) ?? 0
+    c.put_i64(1, a + b)
+}
+
 fn sum2(mut c: akhal.Ctx<State>) {
     let a: i64 = c.query_i64("a") ?? 0
     let b: i64 = c.query_i64("b") ?? 0
@@ -41,6 +48,7 @@ pub fn main() -> u8 {
     r.get("/trap", trap)
     r.ws("/ws", echo_ws)
     r.get("/sum", sum2)
+    r.rpc("/benchmark.BenchmarkService/GetSum", get_sum)
     provide { std.sys.Host, akhal.Native } {
         let o: akhal.Options = akhal.Options {
             port: env("PORT"), tls_port: env("TLS_PORT"), workers: 1, request_ms: 2_000, idle_ms: 4_000,

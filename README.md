@@ -1,6 +1,7 @@
 # Akhal
 
-An Express-style HTTP/1.1 framework for [Blood](https://github.com/anomalyco/blood), built for speed.
+An Express-style HTTP framework for [Blood](https://github.com/anomalyco/blood), built for speed:
+HTTP/1.1, HTTP/2, WebSocket, gRPC and TLS 1.3, from one `serve`.
 
 > **Prototype.** Blood is pre-alpha and Akhal is young: APIs will change, and neither belongs in
 > production yet. Linux only.
@@ -141,6 +142,12 @@ o.listen = [akhal.Listen { port: 8443, tls: true, h2: true }, akhal.Listen { por
 Handlers do not change: a request is turned into the HTTP/1.1 head it stands for, so routes,
 parameters, middleware and `Ctx` behave the same whichever version carried it. Akhal keeps the
 streams, HPACK and the flow control windows to itself. `Routes.ws` is HTTP/1.1 only.
+
+**Static files.** `app.files("/static", "/var/www")` answers from a directory, with the type the
+file's name says and the `.br` or `.gz` beside it where the client takes one. What a worker has
+read it keeps, and it looks at the file's size and the time of its last change on every request, so
+replacing a file changes the next answer. A path may hold letters, digits, `.`, `-`, `_` and `/`
+alone, and no segment of it may be `.` or `..`.
 
 **WebSocket.** `app.ws("/ws", handler)` answers the upgrade itself and then runs `handler` once
 per message:

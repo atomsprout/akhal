@@ -134,16 +134,20 @@ Done when the entry is merged into HttpArena with every validation check passing
 
 ### 0.1.1: WebSocket
 
-Three profiles of weight 1 each: echo, pipelined echo and echo over short-lived connections. A
-WebSocket starts as an HTTP/1.1 request, so the connections and the io_uring engine carry over.
-Needs the upgrade handshake, framing in both directions, ping, pong and close, and routes for it in
-the same style as the others.
+Three profiles of weight 1 each: echo, pipelined echo and echo over short-lived connections. In:
+`Routes.ws` answers the upgrade itself and its handler runs once per message, over the same
+connections and io_uring engine as the requests, so several frames are read from one receive and
+their replies sent in one write. The three profiles pass validation.
 
 ### 0.1.2: HTTP/2
 
 Four profiles of weight 1 each, the largest family after HTTP/1.1, and what gRPC is built on:
-baseline over TLS, static files over TLS, and baseline and JSON over cleartext h2c. Needs ALPN on
-the TLS port, prior-knowledge h2c, frames and streams, flow control, HPACK, and static files.
+baseline over TLS, static files over TLS, and baseline and JSON over cleartext h2c. The protocol
+is in: frames and streams, HPACK with its dynamic table and Huffman code, flow control on the
+connection and on each stream, ALPN on the ports that ask for it, and prior-knowledge h2c on any
+port. A request is turned into the HTTP/1.1 head it stands for, so handlers, routing and
+middleware are the same whichever version carried it. `Routes.files` serves the static profiles.
+Done when the four profiles pass validation and the numbers are in the comparison.
 
 ### 0.1.3: gRPC
 

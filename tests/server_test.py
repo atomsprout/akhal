@@ -257,6 +257,76 @@ def curl(*args):
 
 
 @unittest.skipUnless(shutil.which("curl"), "curl is not installed")
+def grpc_request(a, b):
+    """A unary GetSum call: the five-byte gRPC frame and a SumRequest."""
+    def varint(n):
+        out = b""
+        while n >= 128:
+            out += bytes([(n & 0x7f) | 0x80])
+            n >>= 7
+        return out + bytes([n])
+    message = b"\x08" + varint(a) + b"\x10" + varint(b)
+    return b"\x00" + len(message).to_bytes(4, "big") + message
+
+
+def grpc_reply(body):
+    """The number field 1 of the SumReply carries."""
+    assert body[0] == 0, body[:8]
+    assert int.from_bytes(body[1:5], "big") == len(body) - 5, body[:8]
+    assert body[5] == 0x08, body[:8]
+    n = 0
+    shift = 0
+    for byte in body[6:]:
+        n |= (byte & 0x7f) << shift
+        shift += 7
+        if not byte & 0x80:
+            break
+    return n
+
+
+@unittest.skipUnless(shutil.which("curl"), "curl is not installed")
+class Grpc(unittest.TestCase):
+    """Unary gRPC over h2c and over TLS, as HttpArena's two profiles ask for it."""
+
+    METHOD = "/benchmark.BenchmarkService/GetSum"
+
+    def call(self, url, a, b):
+        with tempfile.NamedTemporaryFile() as req, tempfile.NamedTemporaryFile() as hdr:
+            req.write(grpc_request(a, b))
+            req.flush()
+            out = subprocess.run(
+                ["curl", "-sk", "--max-time", "30", "-X", "POST",
+                 "--data-binary", "@" + req.name,
+                 "-H", "content-type: application/grpc", "-H", "te: trailers",
+                 "-D", hdr.name, "-o", "-", "-w", "%{http_version}"] + url,
+                capture_output=True, timeout=60)
+            self.assertEqual(out.returncode, 0, out.stderr)
+            body, _, version = out.stdout.rpartition(b"2")
+            return body, hdr.read().decode("latin-1")
+
+    def test_sum_over_h2c(self):
+        body, head = self.call(["--http2-prior-knowledge",
+                                f"http://127.0.0.1:{PORT}{self.METHOD}"], 107, 538)
+        self.assertIn("HTTP/2 200", head)
+        self.assertIn("content-type: application/grpc", head)
+        self.assertIn("grpc-status: 0", head)
+        self.assertEqual(grpc_reply(body), 645)
+
+    def test_sum_over_tls(self):
+        body, head = self.call(["--http2", f"https://127.0.0.1:{H2_PORT}{self.METHOD}"], 310, 901)
+        self.assertIn("HTTP/2 200", head)
+        self.assertIn("grpc-status: 0", head)
+        self.assertEqual(grpc_reply(body), 1211)
+
+    def test_a_call_that_is_not_grpc(self):
+        out = subprocess.run(
+            ["curl", "-s", "--http2-prior-knowledge", "-o", "/dev/null", "-w", "%{http_code}",
+             "-X", "POST", "--data-binary", "x",
+             f"http://127.0.0.1:{PORT}{self.METHOD}"],
+            capture_output=True, timeout=60)
+        self.assertEqual(out.stdout, b"415")
+
+
 class Http2(unittest.TestCase):
     """The cleartext side of HTTP/2, against the client the leaderboard validates with."""
 
