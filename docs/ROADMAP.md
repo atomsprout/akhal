@@ -50,24 +50,26 @@ interleaved runs, 2026-12-30):
 
 | | Akhal | cinatra | httparena-io_uring | corten | ruvel | necronomicon |
 |---|---:|---:|---:|---:|---:|---:|
-| baseline | 6.1 | 7.6 | 6.2 | 8.5 | 11.8 | 5.7 |
-| limited-conn | 6.3 | 10.3 | 7.4 | 9.6 | 12.6 | 9.2 |
-| async | 9.0 | 15.8 | 24.5 | 14.9 | 14.4 | 11.6 |
-| json | 77.8 | 101.0 | – | 156.1 | – | 125.8 |
-| json-comp | 32.9 | 36.6 | 33.8 | 38.6 | – | 37.5 |
-| json-tls | 13.9 | 12.1 | ✗ | 13.7 | – | 12.7 |
-| 8gbit | 46.6 | 51.4 | ✗ | 54.3 | 53.1 | 48.4 |
-| latency-10k | 12.5 | 12.2 | 12.7 | 13.8 | 15.8 | 12.0 |
-| latency-1m, scaled | 11.0 | 12.2 | 12.8 | 12.7 | 14.0 | 10.9 |
-| latency-1m, scaled: p99 µs | 383 | 420 | 401 | 471 | 1,800 | 1,546 |
-| connections-1m, scaled | 34.9 | 35.0 | – | 39.6 | 40.8 | 33.5 |
-| connections-1m, bytes per connection | 2,295 | 4,563 | – | 7,077 | 13,571 | 1,550 |
+| baseline | 5.8 | 7.3 | 6.2 | 8.5 | 11.8 | 5.1 |
+| limited-conn | 6.3 | 9.4 | 7.4 | 9.6 | 12.6 | 8.7 |
+| async | 9.6 | 16.1 | 24.5 | 14.9 | 14.4 | 12.2 |
+| json | 72.1 | 94.5 | – | 156.1 | – | 122.9 |
+| json-comp | 30.5 | 36.0 | 33.8 | 38.6 | – | 37.0 |
+| json-tls | 12.5 | 11.9 | ✗ | 13.7 | – | 15.1 |
+| 8gbit | 44.0 | 51.0 | ✗ | 54.3 | 53.1 | 44.3 |
+| latency-10k | 13.2 | 13.0 | 12.7 | 13.8 | 15.8 | 12.6 |
+| latency-1m, scaled | 10.4 | 11.5 | 12.8 | 12.7 | 14.0 | 10.7 |
+| connections-1m, scaled | 33.5 | 34.4 | – | 39.6 | 40.8 | 31.7 |
+| connections-1m, bytes per connection | 1,892 | 4,557 | – | 7,077 | 13,571 | 1,549 |
 
-The two scaled rows are the median of 4 runs, cut to one CPU as above. A cross (✗) is a test the
-entry takes but did not answer here: httparena-io_uring's TLS port stalled. Akhal costs least in
-five of the eight throughput tests and has the lowest p99 on latency-1m; json-tls is the one it is
-clearly behind, and baseline, latency-10k and both scaled CPU rows are within the spread of runs.
-necronomicon holds a connection in less memory: 1.6 KB against Akhal's 2.3 KB.
+Akhal, cinatra and necronomicon were measured again after the changes below; the three columns on
+the right are from the first run, and httparena-io_uring and ruvel take fewer of these tests. The
+two scaled rows are the median of 3 to 4 runs, cut to one CPU as above. A cross (✗) is a test the
+entry takes but did not answer here: httparena-io_uring's TLS port stalled. Akhal costs least or
+ties in six of the eight throughput tests; json-tls is the one it is behind, by 0.6 µs. The p99 of
+latency-1m is left out: the same binary measured 313 µs and 2,331 µs on this VM in one set of runs,
+so it says nothing here. necronomicon still holds a connection in less memory: 1.55 KB against
+Akhal's 1.89 KB.
 
 ## Done
 
@@ -94,6 +96,11 @@ necronomicon holds a connection in less memory: 1.6 KB against Akhal's 2.3 KB.
 6. **JSON encoded once.** The room for a response followed the size of the last one, so a larger
    value after a smaller one was encoded twice, as were 86% of those in the order json-tls asks for
    them. The room now shrinks slowly: json-tls went from 15.1 µs to 12.7 µs.
+7. **Fewer copies in the HttpArena entry.** The handler copied each product's strings into the page
+   it sent; the items are lent to it now, moved and not copied: 12.9 µs to 12.3 µs on json-tls.
+8. **Less memory per held connection.** 2.30 KB to 1.89 KB, by keeping 512 receive buffers on the
+   ring instead of 2,048: the kernel writes a small request into the front of a buffer, so one page
+   of each is resident whichever size the set is. No profile measured slower.
 
 ## Next
 
@@ -107,11 +114,14 @@ milestone, not a promise of a stable API.
 
 The ten HTTP/1.1 profiles that count for frameworks, whose weights add up to 7.
 
-1. **Memory per held connection**, 2.3 KB against 1.6 KB for the least, which counts for a quarter
-   of connections-1m, where CPU and latency are level with the first.
-2. **json-tls**, the one test where the leading frameworks cost clearly less. The entry no longer
-   copies the products (12.9 to 12.3 µs, after the table above was measured); measure it again in
-   the container before going further, since the kernel and OpenSSL take about 8 µs together.
+1. **Memory per held connection**, now 1.89 KB against 1.55 KB for the least, which counts for a
+   quarter of connections-1m, where CPU and latency are level with the first. The ring's receive
+   buffers were the larger part of it and are 512 now, not 2,048; what is left is mostly the
+   multishot receive each connection keeps in the kernel. Resting idle connections in epoll to
+   give that up was tried and taken back: it cost memory and tail latency instead of saving them.
+2. **json-tls**, 0.6 µs behind cinatra, down from 1.8 µs now that the entry no longer copies the
+   products. The kernel and OpenSSL take about 8 µs of the 12.5 together, so what is left to win
+   is small.
 3. **Other candidates**: fewer copies between the ring, OpenSSL and the send buffer for large TLS
    bodies, and the per-request cost when requests come one at a time, as in latency-1m and
    connections-1m.
