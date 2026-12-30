@@ -110,10 +110,21 @@ Three things, none of them a reason to hold the entry back:
    same eight were degraded before the memory work, on a four-CPU VM; what the board's own box
    makes of them is for the board to measure.
 3. **Six attacks report `no-endpoint`**: decompression-bomb, decomp-codec-bypass, hashdos,
-   json-nesting-bomb, multipart-flood and json-bignum. They need a route that decodes a compressed
-   request body, a form, a multipart body or a hostile JSON number, and the entry has none: it is
-   the profiles' routes and nothing else. They are not counted against the entry, and they are not
-   evidence for it either.
+   json-nesting-bomb, multipart-flood and json-bignum. All six dial `/parse`, a route that reads a
+   body and parses it -- a compressed one, a form, a multipart body, a hostile JSON number -- and
+   the entry has no such route: it is the profiles' routes and nothing else. They are not counted
+   against the entry, and they are not evidence for it either.
+
+On the published results, 27 entries have a resilience score. The ones at the top read 43 of 43,
+not 37 of 37: they answer `/parse`, so all six count for them. Of the eight that are `degraded`
+here, every one is `survived` for almost all of those entries, measured on the board's own machine
+-- which is the reason to read this VM's eight with care rather than as a verdict on Akhal. The
+board measures the entry itself; these numbers only say what was seen here.
+
+Raising that score is a piece of work in its own right, for after the entry is in: a `/parse` route
+needs request-body decoding with an inflated-size cap, a form parser, a multipart parser with a
+part cap, and a JSON parser with a depth cap -- each of them the thing the matching attack is
+written to break.
 
 What was found and fixed while preparing this, all of it in Akhal itself:
 
