@@ -99,10 +99,11 @@ necronomicon holds a connection in less memory: 1.6 KB against Akhal's 2.3 KB.
 
 Each release adds what one more of HttpArena's protocol families needs. The board scores each family
 on its own and adds them up for the overall composite, where a family an entry does not serve counts
-nothing; the order follows the weight a family carries against the work it takes. A 0.x tag marks a
+nothing; the order follows the weight a family carries against the work it takes. The 0.1 releases
+cover HTTP/1.1 and what builds on its connections and on HTTP/2; 0.2 adds QUIC. A 0.x tag marks a
 milestone, not a promise of a stable API.
 
-### 0.1: first on HTTP/1.1
+### 0.1.0: first on HTTP/1.1
 
 The ten HTTP/1.1 profiles that count for frameworks, whose weights add up to 7.
 
@@ -121,25 +122,25 @@ The ten HTTP/1.1 profiles that count for frameworks, whose weights add up to 7.
 
 Done when the entry is merged into HttpArena with every validation check passing.
 
-### 0.2: WebSocket
+### 0.1.1: WebSocket
 
 Three profiles of weight 1 each: echo, pipelined echo and echo over short-lived connections. A
 WebSocket starts as an HTTP/1.1 request, so the connections and the io_uring engine carry over.
 Needs the upgrade handshake, framing in both directions, ping, pong and close, and routes for it in
 the same style as the others.
 
-### 0.3: HTTP/2
+### 0.1.2: HTTP/2
 
 Four profiles of weight 1 each, the largest family after HTTP/1.1, and what gRPC is built on:
 baseline over TLS, static files over TLS, and baseline and JSON over cleartext h2c. Needs ALPN on
 the TLS port, prior-knowledge h2c, frames and streams, flow control, HPACK, and static files.
 
-### 0.4: gRPC
+### 0.1.3: gRPC
 
 Two profiles, unary calls over cleartext h2 and over TLS. Needs protobuf encoding, unary calls, and
 gRPC's status codes and trailers on top of HTTP/2.
 
-### 0.5: HTTP/3
+### 0.2.0: HTTP/3
 
 Two profiles, baseline and static files over QUIC. Last because QUIC is the most work for the
 least weight: its own transport over UDP, loss recovery and congestion control, and TLS 1.3 inside
