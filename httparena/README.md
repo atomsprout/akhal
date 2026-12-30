@@ -14,6 +14,8 @@
 | baseline-h2, baseline-h2c | `/baseline2` | the baseline handler, over HTTP/2 |
 | json-h2c | `/json/{count}?m=` | the json-comp handler, over HTTP/2 |
 | static-h2 | `/static/*` | `Routes.files`, which sends the `.br` or `.gz` beside a file |
+| unary-grpc | `/benchmark.BenchmarkService/GetSum` | `Routes.rpc`, over h2c on 8080 |
+| unary-grpc-tls | `/benchmark.BenchmarkService/GetSum` | the same, over TLS on 8443 |
 
 ## Declarations
 

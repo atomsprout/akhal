@@ -87,6 +87,13 @@ fn reorder_document(mut c: akhal.Ctx<State>) {
 /// `GET /ws`: every message back as it came.
 fn echo_ws(mut c: akhal.Ctx<State>) { c.echo_message() }
 
+/// GetSum of benchmark.proto: SumRequest's two fields, and SumReply's one.
+fn get_sum(mut c: akhal.Ctx<State>) {
+    let a: i64 = c.field_i64(1) ?? 0
+    let b: i64 = c.field_i64(2) ?? 0
+    c.put_i64(1, a + b)
+}
+
 /// `POST /echo`
 fn echo(mut c: akhal.Ctx<State>) {
     let body: Vec<u8> = c.body().to_vec()
@@ -112,6 +119,7 @@ pub fn main() -> u8 {
     r.get("/json/{count}", products)
     provide { std.sys.Host, akhal.Native } {
         r.files("/static", std.sys.Env.var("STATIC") ?? "/data/static")
+        r.rpc("/benchmark.BenchmarkService/GetSum", get_sum)
         let dataset: str = std.sys.Env.var("DATASET") ?? "/data/dataset.json"
         let all: Vec<Product> = try { load(dataset)? } catch {
             std.sys.IoError { .. } => { std.sys.Stdio.eprintln("arena: cannot read $dataset"); return 1 },

@@ -19,9 +19,20 @@ def setUpModule():
     t = tmp.name
     with open(t + "/d.json", "w") as f:
         json.dump(PRODUCTS, f)
+    # A few static files, as the static profiles are served from a directory on disk.
+    os.mkdir(t + "/static")
+    with open(t + "/static/reset.css", "w") as f:
+        f.write("*{box-sizing:border-box}\n" * 40)
+    with open(t + "/static/app.js", "w") as f:
+        f.write("export const go = () => 1\n" * 40)
+    with open(t + "/static/manifest.json", "w") as f:
+        json.dump({"name": "akhal"}, f)
+    with gzip.open(t + "/static/reset.css.gz", "wb") as f:
+        f.write(open(t + "/static/reset.css", "rb").read())
     subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=localhost", "-days", "2",
                     "-out", t + "/c.pem", "-keyout", t + "/k.pem"], check=True, capture_output=True)
-    proc = subprocess.Popen([BIN], env={**os.environ, "DATASET": t + "/d.json", "TLS_CERT": t + "/c.pem", "TLS_KEY": t + "/k.pem"})
+    proc = subprocess.Popen([BIN], env={**os.environ, "DATASET": t + "/d.json", "TLS_CERT": t + "/c.pem", "TLS_KEY": t + "/k.pem",
+                                            "STATIC": t + "/static"})
     time.sleep(0.6)
 
 
@@ -234,6 +245,53 @@ class Entry(unittest.TestCase):
         self.assertEqual(page["count"], 3)
         for item in page["items"]:
             self.assertEqual(item["total"], item["price"] * item["quantity"] * 5)
+
+    def test_static_files(self):
+        for name, kind in (("reset.css", "text/css"), ("app.js", "text/javascript"),
+                           ("manifest.json", "application/json")):
+            out = subprocess.run(["curl", "-sk", "--http2", "-o", "/dev/null", "-w",
+                                  "%{http_code}|%{content_type}|%{size_download}",
+                                  f"https://localhost:8443/static/{name}"],
+                                 capture_output=True, timeout=30)
+            code, got, size = out.stdout.decode().split("|")
+            self.assertEqual(code, "200", name)
+            self.assertTrue(got.startswith(kind), got)
+            self.assertGreater(int(size), 0, name)
+        # The file beside it, where the client takes one.
+        out = subprocess.run(["curl", "-sk", "--http2", "-H", "Accept-Encoding: gzip", "-o",
+                              "/dev/null", "-w", "%{content_type}|%{size_download}", "-D", "-",
+                              "https://localhost:8443/static/reset.css"],
+                             capture_output=True, timeout=30)
+        self.assertIn(b"content-encoding: gzip", out.stdout)
+        # Nothing outside the directory, and nothing that is not there.
+        for path in ("/static/nothing.txt", "/static/../dataset.json",
+                     "/static/%2e%2e/dataset.json", "/static//etc/passwd"):
+            out = subprocess.run(["curl", "-sk", "--http2", "--path-as-is", "-o", "/dev/null",
+                                  "-w", "%{http_code}", "https://localhost:8443" + path],
+                                 capture_output=True, timeout=30)
+            self.assertEqual(out.stdout, b"404", path)
+
+    def test_unary_grpc(self):
+        """GetSum over h2c on 8080 and over TLS on 8443, with the trailers gRPC ends on."""
+        message = bytes([0x08, 107, 0x10, 0x9a, 0x04])
+        call = b"\x00" + len(message).to_bytes(4, "big") + message
+        with tempfile.NamedTemporaryFile() as req:
+            req.write(call)
+            req.flush()
+            for url in ("--http2-prior-knowledge",
+                        "http://localhost:8080/benchmark.BenchmarkService/GetSum"), \
+                       ("--http2", "https://localhost:8443/benchmark.BenchmarkService/GetSum"):
+                out = subprocess.run(
+                    ["curl", "-sk", url[0], url[1], "-D", "-", "-X", "POST",
+                     "--data-binary", "@" + req.name,
+                     "-H", "content-type: application/grpc", "-H", "te: trailers"],
+                    capture_output=True, timeout=30)
+                head, _, body = out.stdout.partition(b"\r\n\r\n")
+                self.assertIn(b"HTTP/2 200", head)
+                self.assertIn(b"content-type: application/grpc", head)
+                self.assertIn(b"grpc-status: 0", body)
+                # 107 + 538 = 645, as a varint of field 1.
+                self.assertEqual(body[:8], b"\x00\x00\x00\x00\x03\x08\x85\x05")
 
     def test_tls_offers_http11(self):
         ctx = ssl._create_unverified_context()
