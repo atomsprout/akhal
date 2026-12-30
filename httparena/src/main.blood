@@ -8,9 +8,48 @@ struct Product {
     id: i64, name: str, category: str, price: i64, quantity: i64, active: bool, tags: Vec<str>, rating: Rating,
 }
 
-@derive(std.Json)
-struct Priced {
-    id: i64, name: str, category: str, price: i64, quantity: i64, active: bool, tags: Vec<str>, rating: Rating, total: i64,
+/// A product with its total, borrowing the product's strings rather than copying them.
+struct Priced { p: view Product, total: i64 }
+
+/// The derived encoding of `Product` with `total` after its fields, each value written by its own
+/// `std.Json` encoder. A `view` field has no derived encoding, so the keys are written here.
+impl std.Json for Priced {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let p: view Product = x.p
+        put(mut out, mut at, "{\"id\":")
+        std.Json.to_json(p.id, mut out, mut at)
+        put(mut out, mut at, ",\"name\":")
+        std.Json.to_json(p.name, mut out, mut at)
+        put(mut out, mut at, ",\"category\":")
+        std.Json.to_json(p.category, mut out, mut at)
+        put(mut out, mut at, ",\"price\":")
+        std.Json.to_json(p.price, mut out, mut at)
+        put(mut out, mut at, ",\"quantity\":")
+        std.Json.to_json(p.quantity, mut out, mut at)
+        put(mut out, mut at, ",\"active\":")
+        std.Json.to_json(p.active, mut out, mut at)
+        put(mut out, mut at, ",\"tags\":")
+        std.Json.to_json(p.tags, mut out, mut at)
+        put(mut out, mut at, ",\"rating\":")
+        std.Json.to_json(p.rating, mut out, mut at)
+        put(mut out, mut at, ",\"total\":")
+        std.Json.to_json(x.total, mut out, mut at)
+        put(mut out, mut at, "}")
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } { only_written(at)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } { only_written(at)? }
+    fn absent() -> Self fails { std.json.Bad } { only_written(0)? }
+}
+
+/// Writes `text` at `at` as far as `out` holds it, and moves `at` past it either way, as the
+/// encoders do, so that the caller learns the room the whole value needs.
+fn put(mut out: [u8], mut at: u64, text: str) {
+    let b: [u8] = text
+    for c in b { if at < out.len() { out[at] = c }; at += 1 }
+}
+
+fn only_written(at: u64) -> Priced from {} fails { std.json.Bad } {
+    fail std.json.Bad { at, expected: "nothing: a Priced is only written", found: .Other }
 }
 
 @derive(std.Json)
@@ -45,10 +84,7 @@ fn products(mut c: akhal.Ctx<State>) {
     let items: Vec<Priced> = Vec.with_capacity(count)
     for i in 0..count {
         let p: view Product = c.state.products[i]
-        items.push(Priced {
-            id: p.id, name: p.name.clone(), category: p.category.clone(), price: p.price, quantity: p.quantity,
-            active: p.active, tags: p.tags.clone(), rating: p.rating, total: p.price * p.quantity * m,
-        })
+        items.push(Priced { p, total: p.price * p.quantity * m })
     }
     c.send(200, Page { items, count })
 }
