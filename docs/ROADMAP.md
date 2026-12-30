@@ -45,6 +45,24 @@ connections held, each sending a request every four seconds. Every entry held ev
 kept the rate. Neither shows what only a million connections would, such as a table that cannot
 grow.
 
+Against the frameworks that lead HttpArena's columns, measured the same way (lower quartile of 6
+interleaved runs, 2026-12-30):
+
+| | Akhal | cinatra | httparena-io_uring | corten | ruvel | necronomicon |
+|---|---:|---:|---:|---:|---:|---:|
+| baseline | 6.1 | 7.6 | 6.2 | 8.5 | 11.8 | 5.7 |
+| limited-conn | 6.3 | 10.3 | 7.4 | 9.6 | 12.6 | 9.2 |
+| async | 9.0 | 15.8 | 24.5 | 14.9 | 14.4 | 11.6 |
+| json | 77.8 | 101.0 | – | 156.1 | – | 125.8 |
+| json-comp | 32.9 | 36.6 | 33.8 | 38.6 | – | 37.5 |
+| json-tls | 13.9 | 12.1 | ✗ | 13.7 | – | 12.7 |
+| 8gbit | 46.6 | 51.4 | ✗ | 54.3 | 53.1 | 48.4 |
+| latency-10k | 12.5 | 12.2 | 12.7 | 13.8 | 15.8 | 12.0 |
+
+A cross (✗) is a test the entry takes but did not answer here: httparena-io_uring's TLS port
+stalled. Akhal costs least in five of the eight; json-tls is the one it is clearly behind, and
+baseline and latency-10k are within the spread of runs.
+
 ## Done
 
 1. **Prototype.** Router, middleware, typed JSON, one worker process per CPU, TLS, supervisor.
@@ -75,7 +93,7 @@ grow.
 
 1. **Optimise further.** Candidates:
    - fewer copies between the ring, OpenSSL and the send buffer for large TLS bodies;
-   - json-tls, about 1.5 µs behind the first: the handler's copies of the products take about 0.7 µs,
+   - json-tls, the one test where the leading frameworks cost clearly less, about 1.8 µs behind: the handler's copies of the products take about 0.7 µs,
      and the kernel and OpenSSL about 8 µs together;
    - memory per held connection, 2.3 KB against 1.6 KB for the least, which counts for a quarter
      of connections-1m;
