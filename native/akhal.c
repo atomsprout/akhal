@@ -388,6 +388,13 @@ int64_t akhal_mem_used(void) {
     return (int64_t)strtoll(rest, NULL, 10) * (int64_t)sysconf(_SC_PAGESIZE);
 }
 
+// Makes `fd` close without waiting: the next close sends a reset, and the kernel lets go of what
+// it was holding to send. For a connection being closed to make room, that is the point.
+void akhal_abort(int fd) {
+    struct linger none = { .l_onoff = 1, .l_linger = 0 };
+    setsockopt(fd, SOL_SOCKET, SO_LINGER, &none, sizeof none);
+}
+
 // The bytes the kernel still holds to send on `fd`: what a client has been given and has not read.
 int64_t akhal_outq(int fd) {
     int n = 0;

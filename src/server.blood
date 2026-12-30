@@ -420,6 +420,9 @@ priv fn Worker.shed<S>(mut w: Worker<S>, budget: u64) needs { Native } {
         if w.conns[id].fd < 0 || w.conns[id].parked != 0 { continue }
         let bytes: u64 = w.held_by(id)
         if bytes < HOG_BYTES { continue }
+        // Closed with a reset, so the kernel lets go of what it was holding for it at once; a
+        // close of the ordinary kind would keep trying to send, and the memory with it.
+        Native.abort_conn(w.conns[id].fd)
         w.drop_conn(id, false)
         freed += bytes
     }

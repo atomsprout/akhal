@@ -31,6 +31,7 @@ pub extern service Native {
     priv fn tls_rotating(ctx: u64, cert: std.ffi.CStr, key: std.ffi.CStr) -> u64 = "akhal_tls_rotating"
     priv fn mem_used() -> i64 = "akhal_mem_used"
     priv fn outq(fd: i32) -> i64 = "akhal_outq"
+    priv fn abort_conn(fd: i32) = "akhal_abort"
     priv fn file_stat(path: std.ffi.CStr, mut stamp: [i64]) -> i64 = "akhal_file_stat"
     priv fn file_read(path: std.ffi.CStr, mut out: [u8]) -> i64 = "akhal_file_read"
     priv fn now_us() -> i64 = "akhal_now_us"
