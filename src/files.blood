@@ -1,22 +1,33 @@
 /// Akhal's static file handler. A route registered with `Routes.files` answers from a directory:
 /// the file as it is on disk, or the `.br` or `.gz` beside it when the client takes one.
 ///
-/// The handler keeps what it has read, and checks the file's size and the time of its last change
-/// on every request: replace a file and the next answer carries the new bytes. Nothing is read
-/// before a request asks for it.
+/// A worker keeps what it has read, and keeps the file open. Before it answers from memory it asks the
+/// kernel about the open file: replace, rename or change the file and the next answer carries the new
+/// bytes. Requests that had all arrived when the worker looked share one look. Looking a path up is what
+/// many processes hold each other up with, so that is done once a second, for a directory or a symbolic
+/// link that was exchanged. Nothing is read before a request asks for it.
 namespace akhal
 
 /// The most a file may be to be kept rather than read again.
 priv const KEEP_FILE: u64 = 4 * 1024 * 1024
-/// Files one worker keeps.
+/// Files one worker keeps, and the bytes they may have together.
 priv const KEEP_FILES: u64 = 256
+priv const KEEP_FILE_BYTES: u64 = 64 * 1024 * 1024
 
-/// A file as it was last read, and what it looked like on disk then.
+/// A file as it was last read, and what the kernel said about it then.
 priv struct Kept {
-    path: str,
+    route: u64,
+    /// Which of the three files of a name: itself, its `.br` or its `.gz`.
+    which: u8,
+    name: std.bytes.Bytes,
+    /// The open file, or -1 for a `.br` or `.gz` that is not there.
+    fd: i32,
     bytes: std.bytes.Bytes,
-    size: u64,
-    stamp: i64,
+    /// Size, inode, last change of the bytes and of anything else.
+    look: Vec<i64>,
+    /// The turn of the event loop it was last looked at in, and the second its path was.
+    turn: u64,
+    second: i64,
 }
 
 /// Registers the directory `root` at `prefix`, which the request's path follows: `files("/static",
@@ -84,68 +95,124 @@ priv fn kind_of(name: [u8]) -> str {
 
 /// Answers from the route's directory, or with 404.
 priv fn send_file<S>(mut c: Ctx<S>) needs { Native } {
-    let name: [u8] = c.raw_param("file") ?? c.rx.view_range(0, 0)
+    // Taken out of the context, which is changed while it is read, and put back for the next.
+    let name: std.bytes.Bytes = std.mem.replace(mut c.file_name, std.bytes.Bytes.new())
+    name.clear()
+    name.push_bytes(c.raw_param("file") ?? c.rx.view_range(0, 0))
+    find_file(mut c, name)
+    c.file_name = move name
+}
+
+priv fn find_file<S>(mut c: Ctx<S>, name: [u8]) needs { Native } {
     if !plain_path(name) { c.text(404, "not found"); return }
-    let base: std.bytes.Bytes = std.bytes.Bytes.new()
-    base.push_str(c.table.roots[c.route])
-    if !c.table.roots[c.route].ends_with("/") { base.push_byte('/') }
-    base.push_bytes(name)
-    let kind: str = kind_of(name)
     // A file beside the original, already compressed, is a file read rather than compression.
     let encoding: str = ""
     let accepts: str = c.header("accept-encoding") ?? ""
-    if takes(accepts, "br") && open_file(mut c, base, ".br") { encoding = "br" }
-    else if takes(accepts, "gzip") && open_file(mut c, base, ".gz") { encoding = "gzip" }
-    else if !open_file(mut c, base, "") { c.text(404, "not found"); return }
-    c.kind = kind
+    let br: bool = takes(accepts, "br")
+    let gz: bool = takes(accepts, "gzip")
+    if br && open_file(mut c, name, 1) { encoding = "br" }
+    else if gz && open_file(mut c, name, 2) { encoding = "gzip" }
+    else if !open_file(mut c, name, 0) { c.text(404, "not found"); return }
+    else {
+        // Only of a file that is there, or a client could fill the memory with names.
+        if br { keep_none(mut c, name, 1) }
+        if gz { keep_none(mut c, name, 2) }
+    }
+    c.kind = kind_of(name)
     if !encoding.is_empty() { c.set("Content-Encoding", encoding) }
     // `compress` says it as well when it has something to compress.
     if c.encoded || !c.squeeze || !compressible(c.kind) { c.set("Vary", "Accept-Encoding") }
     c.code = 200
 }
 
-/// Reads `base` with `suffix` into the response body, from what the worker kept where it can.
-/// False when there is no such file.
-priv fn open_file<S>(mut c: Ctx<S>, base: std.bytes.Bytes, suffix: str) -> bool needs { Native } {
-    let path: std.bytes.Bytes = std.bytes.Bytes.new()
-    path.push_bytes(base.view_range(0, base.len()))
-    path.push_str(suffix)
-    path.push_byte(0)
-    let name: str = std.text.from_utf8_lossy(path.view_range(0, path.len() - 1))
-    let stamp: Vec<i64> = [0]
-    let size: i64 = provide { std.mem.Arena } {
-        try { Native.file_stat(std.ffi.CStr.from_str(name)?, mut stamp) } catch { _ => -1 }
+/// Where in `files` the file is kept, or their number.
+priv fn kept_at<S>(c: Ctx<S>, name: [u8], which: u8) -> u64 {
+    let i: u64 = 0
+    while i < c.files.len() {
+        if c.files[i].which == which && c.files[i].route == c.route && c.files[i].name.view_range(0, c.files[i].name.len()) == name { return i }
+        i += 1
     }
-    if size < 0 { return false }
-    let bytes: u64 = size.to_u64()
-    for i in 0..c.files.len() {
-        if c.files[i].path != name { continue }
-        if c.files[i].size != bytes || c.files[i].stamp != stamp[0] { break }
+    i
+}
+
+/// Puts the file into the response body, from what the worker kept where that is still what is on disk.
+/// False when there is no such file.
+priv fn open_file<S>(mut c: Ctx<S>, name: [u8], which: u8) -> bool needs { Native } {
+    let i: u64 = kept_at(c, name, which)
+    if i < c.files.len() && still(mut c, i) {
+        if c.files[i].fd < 0 { return false }
         c.out_body.clear()
-        c.out_body.push_bytes(c.files[i].bytes.view_range(0, bytes))
+        c.out_body.push_bytes(c.files[i].bytes)
         return true
     }
-    c.out_body.clear()
-    c.out_body.resize(bytes, 0)
-    let read: i64 = provide { std.mem.Arena } {
-        try { Native.file_read(std.ffi.CStr.from_str(name)?, mut c.out_body.slice_mut(0, bytes)) } catch { _ => -1 }
+    if i < c.files.len() { drop_file(mut c, i) }
+    let look: Vec<i64> = [0, 0, 0, 0]
+    let fd: i32 = provide { std.mem.Arena } {
+        try { Native.file_open(std.ffi.CStr.from_str(path_of(c, name, which))?, mut look) } catch { _ => -1 }
     }
-    if read != size { c.out_body.clear(); return false }
-    keep_file(mut c, name, bytes, stamp[0])
+    if fd < 0 { return false }
+    let size: u64 = look[0].to_u64()
+    c.out_body.clear()
+    c.out_body.resize(size, 0)
+    if Native.file_read(fd, mut c.out_body.slice_mut(0, size)) != look[0] {
+        Native.close(fd)
+        c.out_body.clear()
+        return false
+    }
+    if size > KEEP_FILE { Native.close(fd); return true }
+    let bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    bytes.push_bytes(c.out_body)
+    keep_file(mut c, name, which, fd, move bytes, move look)
     true
 }
 
-/// Keeps the file just read, so the next request for it is a look at the disk and no more.
-priv fn keep_file<S>(mut c: Ctx<S>, name: str, size: u64, stamp: i64) {
-    if size > KEEP_FILE { return }
-    let slot: u64 = c.files.len()
-    for i in 0..c.files.len() { if c.files[i].path == name { slot = i } }
-    if slot == c.files.len() {
-        if c.files.len() >= KEEP_FILES { return }
-        c.files.push(Kept { path: name.clone(), bytes: std.bytes.Bytes.new(), size, stamp })
+/// Whether what is kept is what a look at the disk would find now.
+priv fn still<S>(mut c: Ctx<S>, i: u64) -> bool needs { Native } {
+    if c.files[i].turn == c.turn { return true }
+    if c.files[i].second != c.unix {
+        let look: Vec<i64> = [0, 0, 0, 0]
+        let there: bool = provide { std.mem.Arena } {
+            try { Native.file_look(std.ffi.CStr.from_str(path_of(c, c.files[i].name, c.files[i].which))?, mut look) } catch { _ => false }
+        }
+        if there != (c.files[i].fd >= 0) || (there && !look_same(look, c.files[i].look)) { return false }
+        c.files[i].second = c.unix
+    } else if c.files[i].fd >= 0 && !Native.file_same(c.files[i].fd, c.files[i].look) { return false }
+    c.files[i].turn = c.turn
+    true
+}
+
+priv fn look_same(a: [i64], b: [i64]) -> bool { a[3] != -1 && a[0] == b[0] && a[1] == b[1] && a[2] == b[2] && a[3] == b[3] }
+
+priv fn path_of<S>(c: Ctx<S>, name: [u8], which: u8) -> str {
+    let path: std.bytes.Bytes = std.bytes.Bytes.new()
+    path.push_str(c.table.roots[c.route])
+    if !c.table.roots[c.route].ends_with("/") { path.push_byte('/') }
+    path.push_bytes(name)
+    if which == 1 { path.push_str(".br") } else if which == 2 { path.push_str(".gz") }
+    std.text.from_utf8_lossy(path)
+}
+
+/// Remembers that a name has no such file beside it.
+priv fn keep_none<S>(mut c: Ctx<S>, name: [u8], which: u8) needs { Native } {
+    if kept_at(c, name, which) < c.files.len() { return }
+    keep_file(mut c, name, which, -1, std.bytes.Bytes.new(), [0, 0, 0, 0])
+}
+
+/// Keeps a file, in the place of those that were not asked for the longest.
+priv fn keep_file<S>(mut c: Ctx<S>, name: [u8], which: u8, fd: i32, move bytes: std.bytes.Bytes, move look: Vec<i64>) needs { Native } {
+    while !c.files.is_empty() && (c.files.len() >= KEEP_FILES || c.file_bytes + bytes.len() > KEEP_FILE_BYTES) {
+        let oldest: u64 = 0
+        for i in 1..c.files.len() { if c.files[i].turn < c.files[oldest].turn { oldest = i } }
+        drop_file(mut c, oldest)
     }
-    c.files[slot].size = size
-    c.files[slot].stamp = stamp
-    c.files[slot].bytes.clear()
-    c.files[slot].bytes.push_bytes(c.out_body.view_range(0, size))
+    c.file_bytes += bytes.len()
+    let own: std.bytes.Bytes = std.bytes.Bytes.new()
+    own.push_bytes(name)
+    c.files.push(Kept { route: c.route, which, name: move own, fd, bytes: move bytes, look: move look, turn: c.turn, second: c.unix })
+}
+
+priv fn drop_file<S>(mut c: Ctx<S>, i: u64) needs { Native } {
+    c.file_bytes -= c.files[i].bytes.len()
+    if c.files[i].fd >= 0 { Native.close(c.files[i].fd) }
+    let _ = try { c.files.swap_remove(i)? }
 }

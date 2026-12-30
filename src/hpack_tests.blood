@@ -71,3 +71,73 @@ test "a field block of RFC 7541's appendix C.3 is decoded" {
     field_at(h, 62, mut name, mut value)?
     assert std.text.from_utf8_lossy(value.view_range(0, value.len())) == "www.example.com"
 }
+
+test "a table of bytes that are not UTF-8 counts what the client counts" {
+    let h: FieldTable = field_table()
+    let value: Vec<u8> = Vec.filled(2000, 0xffu8)
+    for _ in 0..5u64 { field_add(mut h, [0xfeu8], value) }
+    assert h.names.len() == 2 && h.bytes == 2 * 2033
+    let name: std.bytes.Bytes = std.bytes.Bytes.new()
+    let back: std.bytes.Bytes = std.bytes.Bytes.new()
+    field_at(h, 62, mut name, mut back)?
+    assert back.view_range(0, back.len()) == value && name.len() == 1
+}
+
+/// Reads a block as a client does, into lines.
+priv fn read_block(mut h: FieldTable, block: [u8]) -> str fails { Hpacked } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < block.len {
+        let first: u8 = block[at]
+        let name: std.bytes.Bytes = std.bytes.Bytes.new()
+        let value: std.bytes.Bytes = std.bytes.Bytes.new()
+        if first & 0x80 != 0 {
+            let index: u64 = hpack_int(block, mut at, 7)?
+            field_at(h, index, mut name, mut value)?
+        } else if first & 0xe0 == 0x20 {
+            h.max = hpack_int(block, mut at, 5)?
+            field_evict(mut h)
+            continue
+        } else {
+            let index: u64 = hpack_int(block, mut at, if first & 0x40 != 0 { 6 } else { 4 })?
+            if index == 0 { hpack_string(block, mut at, mut name)? } else { field_at(h, index, mut name, mut value)?; value.clear() }
+            hpack_string(block, mut at, mut value)?
+            if first & 0x40 != 0 { field_add(mut h, name, value) }
+        }
+        out.push_bytes(name)
+        out.push_str("=")
+        out.push_bytes(value)
+        out.push_str(";")
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+test "what answers repeat takes one byte each, and the client reads the same through every change" {
+    let s: Sent = sent_table()
+    let h: FieldTable = field_table()
+    let least: u64 = 1000
+    for i in 0..3000u64 {
+        // The client changes its mind about the table now and then, twice at once as well.
+        if i == 700 { sent_limit(mut s, 100) }
+        if i == 900 { sent_limit(mut s, 0); sent_limit(mut s, 65_536) }
+        if i == 1500 { sent_limit(mut s, 0) }
+        if i == 1600 { sent_limit(mut s, 200) }
+        if i == 2000 { sent_limit(mut s, 4096) }
+        let out: std.bytes.Bytes = std.bytes.Bytes.new()
+        let kind: str = if i % 7 == 0 { "text/html" } else { "application/json" }
+        let odd: str = if i % 5 == 0 { "X-Id: $i\r\n" } else { "" }
+        let day: str = "day ${i / 50}"
+        put_begin(mut s, mut out)
+        put_kind(mut s, mut out, kind)
+        put_size(mut s, mut out, i % 130)
+        put_date(mut s, mut out, (i / 50).to_i64(), day)
+        put_lines(mut s, mut out, "Server: akhal\r\n${odd}Set-Cookie: s=1\r\nVary: \r\n")
+        let less: str = if i % 5 == 0 { "x-id=$i;" } else { "" }
+        assert read_block(mut h, out)? == "content-type=$kind;content-length=${i % 130};date=$day;server=akhal;${less}set-cookie=s=1;vary=;"
+        assert h.max == s.max && h.bytes == s.bytes
+        least = std.num.min(least, out.len())
+        if i == 1550 { assert h.bytes == 0 }
+    }
+    // Five fields and the cookie, which is spelled out every time: 1 + 1 + 10 + 1 + 3.
+    assert least <= 22
+}

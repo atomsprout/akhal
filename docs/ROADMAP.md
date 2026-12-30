@@ -141,6 +141,14 @@ Akhal's 1.89 KB.
     everything. A model that knew nothing of Akhal wrote an application from them alone, and what it
     stumbled over was corrected.
 
+14. **What the 64-core machine showed.** On HttpArena's own hardware (2026-12-30) the entry came first
+    of about 170 on baseline and on async, second on json, and first of its family on WebSocket. It
+    also came 64th of 71 on static files over HTTP/2, which no small machine had shown: each answer
+    looked its file up by path, and 64 processes held each other up over the same directory entries.
+    Files are kept open now and asked after by descriptor, once for all requests that arrived together.
+    With six workers an answer went from 18.6 µs to 6.9 µs. Over HTTP/2, header fields that answers
+    repeat take a byte each: 59 bytes for a small answer became 26.
+
 ## Next
 
 - **HttpArena**: the entry is proposed as

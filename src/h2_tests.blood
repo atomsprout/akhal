@@ -122,8 +122,14 @@ test "the answer says 200 with the static table's own byte" {
         let block: [u8] = bytes[span[0]..span[1]]
         // 0x88 is the static table's `:status: 200`, and the fields follow it as literals.
         assert block.len > 1 && block[0] == 0x88
-        // Every field after it is a literal that is not indexed, so its first byte is below 0x40.
-        assert block[1] < 0x40
+        // The type is a literal that goes into the client's table: 0x40 with the static table's 31.
+        assert block[1] == 0x5f
+        // On the same connection the next answer is all indexes, a byte for each field.
+        let ask: std.bytes.Bytes = get_block("/baseline2?a=1&b=1")
+        let headers: std.bytes.Bytes = a_frame(H2_HEADERS, END_HEADERS | END_STREAM, 3, ask)
+        let next: std.bytes.Bytes = on_h2(mut c, headers)
+        let at: Vec<u64> = load_at(next, H2_HEADERS.to_u64())
+        assert at[1] - at[0] == 4 && load_of(next, H2_DATA.to_u64()) == "2"
     }
 }
 

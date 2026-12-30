@@ -277,8 +277,10 @@ keeps the session in a signed cookie that every worker can check.
 ## Static files
 
 `app.files("/static", "/var/www")` answers from a directory, with the type the file's name says and the
-`.br` or `.gz` beside it where the client takes one. A worker keeps what it has read and looks at the
-file's size and time of change on every request, so replacing a file changes the next answer. A path may
+`.br` or `.gz` beside it where the client takes one. A worker keeps what it has read, up to 64 MiB, and
+asks the kernel before each answer whether the open file has changed, so replacing a file changes the
+next one. A directory or symbolic link that is exchanged, and a `.br` or `.gz` that is new, are seen
+within a second. A path may
 hold letters, digits, `.`, `-`, `_` and `/` alone, and no segment of it may be `.` or `..`. There is no
 index file and no listing, and byte ranges are not served.
 

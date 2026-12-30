@@ -348,27 +348,57 @@ void akhal_tls_close(uint64_t s, bool clean) {
 
 // ---- files, for the static file handler
 
-// The size of `path`, with its last change in `stamp`, or -1 when it is no regular file.
-int64_t akhal_file_stat(const char *path, int64_t *stamp, size_t count) {
+// What tells one state of a file from another. A file that was written a moment ago may be written
+// again within the same tick of the clock its times are taken from, so it is given a time that no file
+// has, and is read again until it has rested.
+static void look_at(const struct stat *info, int64_t *look) {
+    struct timespec now;
+    clock_gettime(CLOCK_REALTIME, &now);
+    look[0] = (int64_t)info->st_size;
+    look[1] = (int64_t)info->st_ino;
+    look[2] = (int64_t)info->st_mtim.tv_sec * 1000000000 + info->st_mtim.tv_nsec;
+    look[3] = (int64_t)info->st_ctim.tv_sec * 1000000000 + info->st_ctim.tv_nsec;
+    int64_t age = (int64_t)now.tv_sec * 1000000000 + now.tv_nsec - look[3];
+    if (age >= 0 && age < 20000000) look[3] = -1;
+}
+
+// Opens a regular file to be read. The descriptor, or -1.
+int32_t akhal_file_open(const char *path, int64_t *look, size_t count) {
     struct stat info;
-    if (count < 1) return -1;
-    if (stat(path, &info) != 0 || !S_ISREG(info.st_mode)) return -1;
-    *stamp = (int64_t)info.st_mtim.tv_sec * 1000000000 + info.st_mtim.tv_nsec;
-    return (int64_t)info.st_size;
+    // Not to wait for the other end of a pipe that somebody put there.
+    int fd = count < 4 ? -1 : open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    if (fd < 0) return -1;
+    if (fstat(fd, &info) != 0 || !S_ISREG(info.st_mode)) { close(fd); return -1; }
+    look_at(&info, look);
+    return fd;
+}
+
+bool akhal_file_look(const char *path, int64_t *look, size_t count) {
+    struct stat info;
+    if (count < 4 || stat(path, &info) != 0 || !S_ISREG(info.st_mode)) return false;
+    look_at(&info, look);
+    return true;
+}
+
+// Whether the open file is as it was, and still the one its name leads to: a file that is replaced,
+// removed or renamed changes its `ctime`.
+bool akhal_file_same(int32_t fd, const int64_t *look, size_t count) {
+    struct stat info;
+    int64_t now[4];
+    if (count < 4 || fstat(fd, &info) != 0 || info.st_nlink == 0) return false;
+    look_at(&info, now);
+    return memcmp(now, look, sizeof now) == 0 && now[3] != -1;
 }
 
 // Reads the whole file into `buf`. The bytes read, or -1.
-int64_t akhal_file_read(const char *path, uint8_t *buf, size_t cap) {
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
-    if (fd < 0) return -1;
-    uint64_t at = 0;
+int64_t akhal_file_read(int32_t fd, uint8_t *buf, size_t cap) {
+    size_t at = 0;
     while (at < cap) {
-        ssize_t n = read(fd, buf + at, cap - at);
-        if (n < 0) { if (errno == EINTR) continue; close(fd); return -1; }
+        ssize_t n = pread(fd, buf + at, cap - at, (off_t)at);
+        if (n < 0) { if (errno == EINTR) continue; return -1; }
         if (n == 0) break;
-        at += (uint64_t)n;
+        at += (size_t)n;
     }
-    close(fd);
     return (int64_t)at;
 }
 

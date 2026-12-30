@@ -1,12 +1,12 @@
 /// HPACK, the header compression of HTTP/2 (RFC 7541). Akhal decodes everything a client may
-/// send, dynamic table and Huffman included, and encodes its own fields with the static table.
+/// send, dynamic table and Huffman included, and puts what its answers repeat in a table of its own.
 namespace akhal
 
 /// The peer's dynamic table, and what its SETTINGS allow it to grow to.
 priv struct FieldTable {
     /// Entries oldest first, so index 62 is the last of them.
-    names: Vec<str>,
-    values: Vec<str>,
+    names: Vec<std.bytes.Bytes>,
+    values: Vec<std.bytes.Bytes>,
     bytes: u64,
     max: u64 = 4096,
     /// What our own SETTINGS allow; the peer may not raise its table past this.
@@ -115,23 +115,193 @@ priv fn field_at(h: FieldTable, index: u64, mut name: std.bytes.Bytes, mut value
     let back: u64 = index - 62
     if back >= h.names.len() { fail .Bad }
     let slot: u64 = h.names.len() - 1 - back
-    name.push_str(h.names[slot])
-    value.push_str(h.values[slot])
+    name.push_bytes(h.names[slot])
+    value.push_bytes(h.values[slot])
 }
 
 /// Adds an entry, dropping the oldest ones the table no longer has room for.
 priv fn field_add(mut h: FieldTable, name: [u8], value: [u8]) {
     let size: u64 = name.len + value.len + 32
-    h.names.push(std.text.from_utf8_lossy(name))
-    h.values.push(std.text.from_utf8_lossy(value))
+    // As they came, which need not be UTF-8: a table that counts other bytes than the client does
+    // holds other entries.
+    let n: std.bytes.Bytes = std.bytes.Bytes.new()
+    n.push_bytes(name)
+    h.names.push(move n)
+    let v: std.bytes.Bytes = std.bytes.Bytes.new()
+    v.push_bytes(value)
+    h.values.push(move v)
     h.bytes += size
     field_evict(mut h)
 }
 
 priv fn field_evict(mut h: FieldTable) {
     while h.bytes > h.max && !h.names.is_empty() {
-        let name: str = try { h.names.remove(0)? } catch { _ => return }
-        let value: str = try { h.values.remove(0)? } catch { _ => return }
+        let name: std.bytes.Bytes = try { h.names.remove(0)? } catch { _ => return }
+        let value: std.bytes.Bytes = try { h.values.remove(0)? } catch { _ => return }
         h.bytes -= name.len() + value.len() + 32
     }
+}
+
+// ---- our own table, of what the answers on a connection repeat
+
+/// A header line that was sent before, and where the table has it: 0 for a line seen once, which is
+/// not in the table yet.
+priv struct SentLine { text: std.bytes.Bytes, at: u64 }
+
+/// What this end has put in the table the client keeps for it. Entries are numbered from 1 in the order
+/// they were added, and only the last `sizes.len()` of them are still there.
+priv struct Sent {
+    sizes: Vec<u64>,
+    bytes: u64 = 0,
+    count: u64 = 0,
+    /// The most the table may hold: 4096, or less if the client's SETTINGS say so.
+    max: u64 = 4096,
+    /// The client changed `max`, which the next block has to begin by confirming, with the least it was
+    /// in between.
+    resized: bool = false,
+    low: u64 = 4096,
+    /// Where the date of the second `date_unix` is, the type `kind`, and lengths of one or two digits.
+    date_unix: i64 = 0,
+    date: u64 = 0,
+    kind: std.bytes.Bytes,
+    kind_at: u64 = 0,
+    lengths: Vec<u64>,
+    lines: Vec<SentLine>,
+    /// The next of `lines` to give up for another.
+    turn: u64 = 0,
+}
+
+/// Header lines remembered for one connection.
+priv const SENT_LINES: u64 = 16
+
+priv fn sent_table() -> Sent { Sent { sizes: [], kind: std.bytes.Bytes.new(), lengths: [], lines: [] } }
+
+/// The client's SETTINGS give its table `size` bytes.
+priv fn sent_limit(mut s: Sent, size: u64) {
+    let max: u64 = std.num.min(size, 4096)
+    if max == s.max { return }
+    s.low = std.num.min(if s.resized { s.low } else { s.max }, max)
+    s.max = max
+    s.resized = true
+    sent_evict(mut s)
+}
+
+priv fn sent_evict(mut s: Sent) {
+    while s.bytes > s.max && !s.sizes.is_empty() {
+        let size: u64 = try { s.sizes.remove(0)? } catch { _ => return }
+        s.bytes -= size
+    }
+}
+
+/// Counts an entry in. Its number, or 0 when the table has no room for it.
+priv fn sent_add(mut s: Sent, size: u64) -> u64 {
+    if size > s.max { return 0 }
+    s.sizes.push(size)
+    s.bytes += size
+    s.count += 1
+    sent_evict(mut s)
+    s.count
+}
+
+/// Writes the entry numbered `at` by its index. False when it is no longer there.
+priv fn put_sent(s: Sent, mut out: std.bytes.Bytes, at: u64) -> bool {
+    if at == 0 || s.count - at >= s.sizes.len() { return false }
+    put_int(mut out, 62 + s.count - at, 7, 0x80)
+    true
+}
+
+/// Writes an integer behind the bits of `top`, with a prefix of `bits`.
+priv fn put_int(mut out: std.bytes.Bytes, n: u64, bits: u8, top: u8) {
+    let most: u64 = (1u64 << bits) - 1
+    if n < most { out.push_byte(n.to_u8() | top); return }
+    out.push_byte(most.to_u8() | top)
+    let left: u64 = n - most
+    while left >= 128 { out.push_byte(((left & 0x7f) | 0x80).to_u8()); left = left >> 7 }
+    out.push_byte(left.to_u8())
+}
+
+/// Writes a field whose name the static table has at `index`, and adds it to the table. Its number.
+priv fn put_new(mut s: Sent, mut out: std.bytes.Bytes, index: u64, value: [u8]) -> u64 {
+    let at: u64 = sent_add(mut s, STATIC_NAME[index - 1].len() + value.len + 32)
+    if at == 0 { put_int(mut out, index, 4, 0) } else { put_int(mut out, index, 6, 0x40) }
+    put_string(mut out, value)
+    at
+}
+
+/// Begins a block: a table that changed its size says so before any field.
+priv fn put_begin(mut s: Sent, mut out: std.bytes.Bytes) {
+    if !s.resized { return }
+    if s.low < s.max { put_int(mut out, s.low, 5, 0x20) }
+    put_int(mut out, s.max, 5, 0x20)
+    s.resized = false
+}
+
+priv fn put_date(mut s: Sent, mut out: std.bytes.Bytes, unix: i64, text: [u8]) {
+    if s.date_unix == unix && put_sent(s, mut out, s.date) { return }
+    s.date = put_new(mut s, mut out, 33, text)
+    s.date_unix = unix
+}
+
+priv fn put_kind(mut s: Sent, mut out: std.bytes.Bytes, kind: [u8]) {
+    if s.kind.view_range(0, s.kind.len()) == kind && put_sent(s, mut out, s.kind_at) { return }
+    s.kind_at = put_new(mut s, mut out, 31, kind)
+    s.kind.clear()
+    s.kind.push_bytes(kind)
+}
+
+priv fn put_size(mut s: Sent, mut out: std.bytes.Bytes, n: u64) {
+    let digits: std.bytes.Bytes = std.bytes.Bytes.new()
+    // Longer ones seldom come again.
+    if n >= 100 {
+        digits.push_u64(n)
+        put_int(mut out, 28, 4, 0)
+        put_string(mut out, digits)
+        return
+    }
+    if s.lengths.is_empty() { s.lengths = Vec.filled(100, 0) }
+    if put_sent(s, mut out, s.lengths[n]) { return }
+    digits.push_u64(n)
+    s.lengths[n] = put_new(mut s, mut out, 28, digits)
+}
+
+/// Writes header lines, which are as HTTP/1.1 sends them. A line that comes a second time goes into the
+/// table, so that one that is different every time, such as an `ETag`, never does.
+priv fn put_lines(mut s: Sent, mut out: std.bytes.Bytes, lines: [u8]) {
+    let at: u64 = 0
+    while at < lines.len {
+        let stop: u64 = at
+        while stop + 1 < lines.len && !(lines[stop] == '\r' && lines[stop + 1] == '\n') { stop += 1 }
+        put_line(mut s, mut out, lines[at..stop])
+        at = stop + 2
+    }
+}
+
+priv fn put_line(mut s: Sent, mut out: std.bytes.Bytes, line: [u8]) {
+    let colon: u64 = 0
+    while colon < line.len && line[colon] != ':' { colon += 1 }
+    if colon == line.len { return }
+    let known: u64 = 0
+    while known < s.lines.len() && s.lines[known].text.view_range(0, s.lines[known].text.len()) != line { known += 1 }
+    if known < s.lines.len() && put_sent(s, mut out, s.lines[known].at) { return }
+    let from: u64 = colon + 1
+    while from < line.len && line[from] == ' ' { from += 1 }
+    // What one client alone may know is never put where a guess could be compared with it.
+    let secret: bool = colon == 10 && std.bytes.eq_ignore_ascii_case(line, 0, colon, "set-cookie")
+    if known < s.lines.len() && !secret {
+        s.lines[known].at = sent_add(mut s, colon + line.len - from + 32)
+        out.push_byte(if s.lines[known].at == 0 { 0 } else { 0x40 })
+    } else {
+        out.push_byte(if secret { 0x10 } else { 0 })
+        if !secret {
+            if s.lines.len() < SENT_LINES { s.lines.push(SentLine { text: std.bytes.Bytes.new(), at: 0 }) }
+            known = s.turn
+            s.turn = (s.turn + 1) % SENT_LINES
+            s.lines[known].at = 0
+            s.lines[known].text.clear()
+            s.lines[known].text.push_bytes(line)
+        }
+    }
+    put_int(mut out, colon, 7, 0)
+    for i in 0..colon { out.push_byte(if line[i] >= 'A' && line[i] <= 'Z' { line[i] + 32 } else { line[i] }) }
+    put_string(mut out, line[from..line.len])
 }

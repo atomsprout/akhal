@@ -483,6 +483,7 @@ priv fn Worker.shed<S>(mut w: Worker<S>, budget: u64) needs { Native } {
 priv fn tick<S>(mut w: Worker<S>, o: Options) needs { Native } {
     w.us = Native.now_us()
     w.now = w.us / 1000
+    w.c.turn += 1
     let wall: i64 = Native.unix_seconds()
     if wall == w.second { return }
     w.second = wall

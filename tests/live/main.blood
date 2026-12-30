@@ -159,6 +159,7 @@ pub fn main() -> u8 {
     inner.files("/private", "tests/files")
     r.mount("/in", inner)
     provide { std.sys.Host, akhal.Native, Work } {
+        r.files("/disk", std.sys.Env.var("FILES") ?? "tests/files")
         let o: akhal.Options = akhal.Options {
             port: env("PORT"), tls_port: env("TLS_PORT"), workers: 1, helpers: 2, request_ms: 2_000, idle_ms: 4_000,
             engine: if std.sys.Env.var("ENGINE") == .Some("epoll") { .Epoll } else { .Auto },

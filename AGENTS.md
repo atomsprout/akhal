@@ -30,7 +30,7 @@ work in a container with the packages the README lists.
 blood check && blood test
 blood build live.main -o live && python3 tests/server_test.py ./live && ENGINE=epoll python3 tests/server_test.py ./live
 for e in hello notes login upload events; do blood build $e.main -o out/$e; done; python3 tests/examples_test.py out
-blood build arena.main -o arena && python3 httparena/test.py ./arena
+blood build arena.main -o arena && python3 httparena/test.py ./arena   # Ubuntu 26.04
 ```
 
 `tests/h3_test.py` needs ngtcp2, nghttp3 and aioquic, which Ubuntu 26.04 has: `blood build live_h3.main -o

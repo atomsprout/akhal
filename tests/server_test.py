@@ -18,7 +18,7 @@ def setUpModule():
     subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes",
                     "-subj", "/CN=localhost", "-days", "2", "-out", cert, "-keyout", key], check=True, capture_output=True)
     proc = subprocess.Popen([BIN], env={**os.environ, "PORT": str(PORT), "TLS_PORT": str(TLS_PORT), "H2_PORT": str(H2_PORT), "CERT": cert, "KEY": key,
-                                            "SSL_CERT_FILE": cert})
+                                            "SSL_CERT_FILE": cert, "FILES": tmp.name + "/files"})
     for _ in range(50):
         try:
             return socket.create_connection(("127.0.0.1", PORT)).close()
@@ -781,6 +781,74 @@ class Waits(unittest.TestCase):
         blocks = [s[i:i + 64] for s in seen for i in range(0, 10_000, 64)]
         self.assertEqual(len(set(blocks)), len(blocks))
         self.assertAlmostEqual(int(read_reply(self.get(self.connect(), b"/now"))[1]), time.time(), delta=2)
+
+
+class Disk(unittest.TestCase):
+    """What is kept in memory follows the disk."""
+
+    def setUp(self):
+        self.dir = tmp.name + "/files"
+        shutil.rmtree(self.dir, ignore_errors=True)
+        os.mkdir(self.dir)
+        s = socket.create_connection(("127.0.0.1", PORT), timeout=10)
+        self.addCleanup(s.close)
+        self.f = s.makefile("rwb")
+
+    def write(self, name, data):
+        with open(self.dir + "/" + name, "wb") as f: f.write(data)
+
+    def ask(self, name, more=b""):
+        self.f.write(b"GET /disk/" + name.encode() + b" HTTP/1.1\r\nHost: a\r\n" + more + b"\r\n")
+        self.f.flush()
+        return read_reply(self.f)
+
+    def test_every_change_is_seen_by_the_next_request(self):
+        self.write("a.txt", b"one")
+        for rest in (0, 0.03):
+            for i in range(20):
+                time.sleep(rest)
+                self.assertEqual(self.ask("a.txt"), self.ask("a.txt"))
+                self.write("a.txt", b"%03d" % i)  # in place, of the same length
+                self.assertEqual(self.ask("a.txt"), (200, b"%03d" % i))
+                self.write("b.txt", b"x%02d" % i)
+                os.rename(self.dir + "/b.txt", self.dir + "/a.txt")
+                self.assertEqual(self.ask("a.txt"), (200, b"x%02d" % i))
+                os.rename(self.dir + "/a.txt", self.dir + "/old.txt")  # aside, and another in its place
+                self.assertEqual(self.ask("a.txt")[0], 404)
+                self.write("a.txt", b"y%02d" % i)
+                self.assertEqual(self.ask("a.txt"), (200, b"y%02d" % i))
+        os.remove(self.dir + "/a.txt")
+        self.assertEqual(self.ask("a.txt")[0], 404)
+
+    def test_a_directory_exchanged_is_seen_within_a_second(self):
+        for name in ("v1", "v2"):
+            os.mkdir(self.dir + "/" + name)
+            self.write(name + "/a.txt", name.encode())
+        os.symlink("v1", self.dir + "/now")
+        self.assertEqual(self.ask("now/a.txt"), (200, b"v1"))
+        os.symlink("v2", self.dir + "/next")
+        os.rename(self.dir + "/next", self.dir + "/now")
+        time.sleep(1.1)
+        self.assertEqual(self.ask("now/a.txt"), (200, b"v2"))
+
+    def test_the_compressed_file_beside_it(self):
+        self.write("a.txt", b"plain")
+        gz = b"Accept-Encoding: gzip, br\r\n"
+        self.assertEqual(self.ask("a.txt", gz), (200, b"plain"))
+        self.write("a.txt.br", b"br")
+        time.sleep(1.1)
+        self.assertEqual(self.ask("a.txt", gz), (200, b"br"))
+        self.assertEqual(self.ask("a.txt"), (200, b"plain"))
+        os.remove(self.dir + "/a.txt.br")
+        self.assertEqual(self.ask("a.txt", gz), (200, b"plain"))
+
+    def test_more_files_than_are_kept(self):
+        for i in range(600): self.write(f"{i}.txt", b"%d" % i)
+        for _ in range(3):
+            for i in range(600): self.assertEqual(self.ask(f"{i}.txt"), (200, b"%d" % i))
+        self.assertLess(len(links()), 330)
+        os.mkfifo(self.dir + "/pipe.txt")
+        self.assertEqual([self.ask(n)[0] for n in ("pipe.txt", "none", "../c.pem", "..")], [404] * 4)
 
 
 class Scarce(unittest.TestCase):

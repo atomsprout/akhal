@@ -94,6 +94,10 @@ pub struct Ctx<S> {
     priv h2_stream: u32,
     /// The files this worker has read, for `Routes.files`.
     priv files: Vec<Kept>,
+    priv file_bytes: u64,
+    priv file_name: std.bytes.Bytes,
+    /// Counts the turns of the event loop.
+    priv turn: u64,
     /// Fields that follow the body, which only HTTP/2 can carry.
     priv trailers: std.bytes.Bytes,
     /// The number of the HTTP/3 request being answered, or 0.

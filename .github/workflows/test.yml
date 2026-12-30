@@ -53,7 +53,6 @@ jobs:
         run: |
           mkdir -p out
           blood build live.main -o out/live
-          blood build arena.main -o out/arena
           for e in hello notes login upload events; do blood build $e.main -o out/$e; done
       - name: Drive a server on io_uring
         run: python3 tests/server_test.py out/live
@@ -61,8 +60,6 @@ jobs:
         run: ENGINE=epoll python3 tests/server_test.py out/live
       - name: Drive the examples
         run: python3 tests/examples_test.py out
-      - name: Drive the HttpArena entry
-        run: python3 httparena/test.py out/arena
 
   # Ubuntu 24.04 has no ngtcp2, so HTTP/3 is tested in a container that has.
   http3:
@@ -87,8 +84,10 @@ jobs:
           mkdir -p /opt/blood
           tar xzf /tmp/blood.tar.gz -C /opt/blood
           echo /opt/blood >> "$GITHUB_PATH"
-      - run: blood build live_h3.main -o live_h3
+      - run: blood build live_h3.main -o live_h3 && blood build arena.main -o arena
       - name: Drive a server on io_uring
         run: python3 tests/h3_test.py ./live_h3
       - name: Drive a server on epoll
         run: ENGINE=epoll python3 tests/h3_test.py ./live_h3
+      - name: Drive the HttpArena entry
+        run: python3 httparena/test.py ./arena

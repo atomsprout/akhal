@@ -65,7 +65,7 @@ priv struct Stream {
     answer: std.bytes.Bytes,
     /// More of the answer is still to be written: it is a stream.
     more: bool = false,
-    /// The fields that end the stream, after the body; gRPC sends its status in them.
+    /// The lines that end the stream, after the body; gRPC sends its status in them.
     trailers: std.bytes.Bytes,
 }
 
@@ -75,6 +75,7 @@ priv const NO_LENGTH: u64 = 0xffff_ffff_ffff_ffff
 /// HTTP/1.1 connection carries no more than the index of the one it does not have.
 priv struct H2 {
     fields: FieldTable,
+    sent: Sent,
     streams: Vec<Stream>,
     /// The largest frame and the window the peer's SETTINGS allow.
     frame_max: u64 = FRAME_BYTES,
@@ -103,7 +104,7 @@ priv struct H2 {
 
 priv fn h2_new() -> H2 {
     H2 {
-        fields: field_table(), streams: [], closed: [], block: std.bytes.Bytes.new(),
+        fields: field_table(), sent: sent_table(), streams: [], closed: [], block: std.bytes.Bytes.new(),
         name: std.bytes.Bytes.new(), value: std.bytes.Bytes.new(), req: std.bytes.Bytes.new(),
     }
 }
@@ -314,38 +315,26 @@ priv fn status_index(code: u16) -> u64 {
     else if code == 500 { 14 } else { 0 }
 }
 
-/// Writes a field whose name the static table holds at `index`, with its value spelled out.
-priv fn put_field(mut out: std.bytes.Bytes, index: u64, value: [u8]) {
-    // A literal that is not indexed, so our own table stays empty and costs nothing.
-    if index < 15 {
-        out.push_byte(index.to_u8())
-    } else {
-        out.push_byte(0x0f)
-        let left: u64 = index - 15
-        while left >= 128 { out.push_byte(((left & 0x7f) | 0x80).to_u8()); left = left >> 7 }
-        out.push_byte(left.to_u8())
-    }
-    put_string(mut out, value)
-}
-
 priv fn put_string(mut out: std.bytes.Bytes, text: [u8]) {
     let coded: u64 = huffman_len(text)
     if coded < text.len {
-        put_length(mut out, coded, 0x80)
+        put_int(mut out, coded, 7, 0x80)
         huffman_encode(mut out, text)
     } else {
-        put_length(mut out, text.len, 0)
+        put_int(mut out, text.len, 7, 0)
         out.push_bytes(text)
     }
 }
 
-priv fn put_length(mut out: std.bytes.Bytes, n: u64, top: u8) {
-    if n < 127 { out.push_byte(n.to_u8() | top); return }
-    out.push_byte(0x7f | top)
-    let left: u64 = n - 127
-    while left >= 128 { out.push_byte(((left & 0x7f) | 0x80).to_u8()); left = left >> 7 }
-    out.push_byte(left.to_u8())
+/// Writes a HEADERS frame around the fields `put` between the two halves of this: the first leaves room for
+/// the frame's length, and the second fills it in.
+priv fn h2_fields_begin(mut c: H2, mut out: std.bytes.Bytes, flags: u8, id: u32) -> u64 {
+    let at: u64 = out.len()
+    frame(mut out, 0, H2_HEADERS, END_HEADERS | flags, id)
+    put_begin(mut c.sent, mut out)
+    at
 }
+priv fn h2_fields_end(mut out: std.bytes.Bytes, at: u64) { out.put_u24_be(at, (out.len() - at - 9).to_u32()) }
 
 /// Encodes the answer the handler built into a HEADERS frame, and puts the body where the flow
 /// control windows let it go.
@@ -354,18 +343,41 @@ priv fn h2_answer<S>(mut c: Ctx<S>, id: u32) needs { Native } {
     if slot >= MAX_STREAMS { return }
     let bare: bool = c.code == 204 || c.code == 304
     let ends: bool = c.trailers.is_empty()
-    // An answer that ends in trailers has no length to give: gRPC sends none.
-    let fields: std.bytes.Bytes = h2_fields(c, ends)
     let empty: bool = bare || c.head.method is .Head || c.out_body.is_empty()
-    frame(mut c.out, fields.len(), H2_HEADERS, END_HEADERS | (if empty && ends { END_STREAM } else { 0 }), id)
-    c.out.push_bytes(fields.view_range(0, fields.len()))
+    // An answer that ends in trailers has no length to give: gRPC sends none.
+    h2_head(mut c, ends, if empty && ends { END_STREAM } else { 0 }, id)
     if empty && ends { h2_drop_stream(mut c.h2, id); return }
+    let len: u64 = c.out_body.len()
+    if !empty && len.to_i64() <= std.num.min(c.h2.window, c.h2.streams[slot].window) {
+        // All of it may go at once, as most answers do, and the buffer stays for the next.
+        let at: u64 = 0
+        while at < len {
+            let n: u64 = std.num.min(len - at, c.h2.frame_max)
+            frame(mut c.out, n, H2_DATA, if ends && at + n == len { END_STREAM } else { 0 }, id)
+            c.out.push_bytes(c.out_body.view_range(at, at + n))
+            at += n
+        }
+        c.h2.window -= len.to_i64()
+        c.out_body.clear()
+        if !ends { h2_trail(mut c.h2, mut c.out, c.trailers, id) }
+        let _ = try { c.h2.streams.swap_remove(slot)? }
+        return
+    }
     c.h2.streams[slot].trailers.clear()
-    put_lines(mut c.h2.streams[slot].trailers, c.trailers.view_range(0, c.trailers.len()))
+    c.h2.streams[slot].trailers.push_bytes(c.trailers.view_range(0, c.trailers.len()))
     c.h2.streams[slot].owing = true
     c.h2.streams[slot].at = 0
+    if empty { c.out_body.clear() }
     c.h2.streams[slot].answer = std.mem.replace(mut c.out_body, std.bytes.Bytes.new())
     h2_pump(mut c)
+}
+
+/// Ends the stream with `lines`. They are encoded as they are sent, since the client's table changes with
+/// every block in between.
+priv fn h2_trail(mut h: H2, mut out: std.bytes.Bytes, lines: [u8], id: u32) {
+    let at: u64 = h2_fields_begin(mut h, mut out, END_STREAM, id)
+    put_lines(mut h.sent, mut out, lines)
+    h2_fields_end(mut out, at)
 }
 
 /// Sends what a streaming handler has written, after the head if `first`.
@@ -376,9 +388,7 @@ priv fn h2_part<S>(mut c: Ctx<S>, id: u32, first: bool) needs { Native } {
         c.flow = .Open
         if c.code < 200 || c.code > 599 { c.code = 500 }
         let bare: bool = c.head.method is .Head || c.code == 204 || c.code == 304
-        let fields: std.bytes.Bytes = h2_fields(c, false)
-        frame(mut c.out, fields.len(), H2_HEADERS, END_HEADERS | (if bare { END_STREAM } else { 0 }), id)
-        c.out.push_bytes(fields.view_range(0, fields.len()))
+        h2_head(mut c, false, if bare { END_STREAM } else { 0 }, id)
         if bare { h2_drop_stream(mut c.h2, id); return }
         c.h2.streams[slot].owing = true
     }
@@ -388,51 +398,26 @@ priv fn h2_part<S>(mut c: Ctx<S>, id: u32, first: bool) needs { Native } {
     h2_pump(mut c)
 }
 
-/// The fields of the answer, as HPACK writes them, with its length if it is `sized`.
-priv fn h2_fields<S>(c: Ctx<S>, sized: bool) -> std.bytes.Bytes {
-    let fields: std.bytes.Bytes = std.bytes.Bytes.new()
+/// The HEADERS frame of the answer, with its length if it is `sized`.
+priv fn h2_head<S>(mut c: Ctx<S>, sized: bool, flags: u8, id: u32) {
+    let at: u64 = h2_fields_begin(mut c.h2, mut c.out, flags, id)
     let index: u64 = status_index(c.code)
     if index != 0 {
-        fields.push_byte((0x80 | index).to_u8())
+        c.out.push_byte((0x80 | index).to_u8())
     } else {
         let digits: std.bytes.Bytes = std.bytes.Bytes.new()
         digits.push_u64(c.code.to_u64())
-        put_field(mut fields, 8, digits.view_range(0, digits.len()))
+        put_int(mut c.out, 8, 4, 0)
+        put_string(mut c.out, digits)
     }
-    let bare: bool = c.code == 204 || c.code == 304
-    if !bare {
-        if !c.kind.is_empty() { put_field(mut fields, 31, c.kind) }
-        if sized {
-            let length: std.bytes.Bytes = std.bytes.Bytes.new()
-            length.push_u64(c.out_body.len())
-            put_field(mut fields, 28, length.view_range(0, length.len()))
-        }
+    if c.code != 204 && c.code != 304 {
+        if !c.kind.is_empty() { put_kind(mut c.h2.sent, mut c.out, c.kind) }
+        if sized { put_size(mut c.h2.sent, mut c.out, c.out_body.len()) }
     }
     // `date` is the one field Akhal always sends; the rest are the handler's own lines.
-    put_field(mut fields, 33, c.date[6..c.date.len - 2])
-    put_lines(mut fields, c.fields.view_range(0, c.fields.len()))
-    fields
-}
-
-/// Encodes the handler's own header lines, which are written as HTTP/1.1 sends them.
-priv fn put_lines(mut out: std.bytes.Bytes, lines: [u8]) {
-    let at: u64 = 0
-    while at < lines.len {
-        let stop: u64 = at
-        while stop + 1 < lines.len && !(lines[stop] == '\r' && lines[stop + 1] == '\n') { stop += 1 }
-        let colon: u64 = at
-        while colon < stop && lines[colon] != ':' { colon += 1 }
-        if colon < stop {
-            let from: u64 = colon + 1
-            while from < stop && lines[from] == ' ' { from += 1 }
-            out.push_byte(0)
-            let lower: std.bytes.Bytes = std.bytes.Bytes.new()
-            for i in at..colon { lower.push_byte(if lines[i] >= 'A' && lines[i] <= 'Z' { lines[i] + 32 } else { lines[i] }) }
-            put_string(mut out, lower.view_range(0, lower.len()))
-            put_string(mut out, lines[from..stop])
-        }
-        at = stop + 2
-    }
+    put_date(mut c.h2.sent, mut c.out, c.unix, c.date[6..c.date.len - 2])
+    put_lines(mut c.h2.sent, mut c.out, c.fields.view_range(0, c.fields.len()))
+    h2_fields_end(mut c.out, at)
 }
 
 /// Sends what the windows allow of every answer still owing.
@@ -464,9 +449,8 @@ priv fn h2_pump<S>(mut c: Ctx<S>) {
             if c.h2.streams[i].more { c.h2.streams[i].answer.clear(); c.h2.streams[i].at = 0; i += 1; continue }
             // The trailers end the stream, where there are any.
             if !c.h2.streams[i].trailers.is_empty() {
-                let n: u64 = c.h2.streams[i].trailers.len()
-                frame(mut c.out, n, H2_HEADERS, END_HEADERS | END_STREAM, id)
-                c.out.push_bytes(c.h2.streams[i].trailers.view_range(0, n))
+                let lines: std.bytes.Bytes = std.mem.replace(mut c.h2.streams[i].trailers, std.bytes.Bytes.new())
+                h2_trail(mut c.h2, mut c.out, lines, id)
             } else if !ended {
                 // The end of a stream may come with no more bytes to carry it.
                 frame(mut c.out, 0, H2_DATA, END_STREAM, id)
@@ -826,6 +810,8 @@ priv fn h2_settings<S>(mut c: Ctx<S>, from: u64, to: u64) -> bool {
         } else if key == 5 {
             if value < 16_384 || value > 16_777_215 { h2_goaway(mut c.out, c.h2.last, PROTOCOL_ERROR); return false }
             c.h2.frame_max = std.num.min(value, FRAME_BYTES)
+        } else if key == 1 {
+            sent_limit(mut c.h2.sent, value)
         } else if key == 2 {
             if value > 1 { h2_goaway(mut c.out, c.h2.last, PROTOCOL_ERROR); return false }
         }
