@@ -97,21 +97,58 @@ necronomicon holds a connection in less memory: 1.6 KB against Akhal's 2.3 KB.
 
 ## Next
 
-1. **Optimise further.** Candidates:
-   - fewer copies between the ring, OpenSSL and the send buffer for large TLS bodies;
-   - json-tls, the one test where the leading frameworks cost clearly less: the entry no longer
-     copies the products (12.9 to 12.3 µs, after the table above was measured), and the kernel and
-     OpenSSL take about 8 µs together;
-   - memory per held connection, 2.3 KB against 1.6 KB for the least, which counts for a quarter
-     of connections-1m;
-   - the per-request cost when requests come one at a time, as in latency-1m and connections-1m.
-2. **Submit to HttpArena**, on hold for now, and read the result on its 64-core machine. A new
-   framework enters as `experimental`, which the leaderboard hides by default, and Blood being a
-   pre-release makes the entry `tuned`.
+Each release adds what one more of HttpArena's protocol families needs. The board scores each family
+on its own and adds them up for the overall composite, where a family an entry does not serve counts
+nothing; the order follows the weight a family carries against the work it takes. A 0.x tag marks a
+milestone, not a promise of a stable API.
+
+### 0.1: first on HTTP/1.1
+
+The ten HTTP/1.1 profiles that count for frameworks, whose weights add up to 7.
+
+1. **Memory per held connection**, 2.3 KB against 1.6 KB for the least, which counts for a quarter
+   of connections-1m, where CPU and latency are level with the first.
+2. **json-tls**, the one test where the leading frameworks cost clearly less. The entry no longer
+   copies the products (12.9 to 12.3 µs, after the table above was measured); measure it again in
+   the container before going further, since the kernel and OpenSSL take about 8 µs together.
+3. **Other candidates**: fewer copies between the ring, OpenSSL and the send buffer for large TLS
+   bodies, and the per-request cost when requests come one at a time, as in latency-1m and
+   connections-1m.
+4. **Submit to HttpArena**: pin the image to the final commit and read the result on its 64-core
+   machine. A new framework enters as `experimental`, which the leaderboard hides by default, and
+   Blood being a pre-release makes the entry `tuned`.
+5. **The site** at https://akhal.dev, and a guide in the README that covers the whole API.
+
+Done when the entry is merged into HttpArena with every validation check passing.
+
+### 0.2: WebSocket
+
+Three profiles of weight 1 each: echo, pipelined echo and echo over short-lived connections. A
+WebSocket starts as an HTTP/1.1 request, so the connections and the io_uring engine carry over.
+Needs the upgrade handshake, framing in both directions, ping, pong and close, and routes for it in
+the same style as the others.
+
+### 0.3: HTTP/2
+
+Four profiles of weight 1 each, the largest family after HTTP/1.1, and what gRPC is built on:
+baseline over TLS, static files over TLS, and baseline and JSON over cleartext h2c. Needs ALPN on
+the TLS port, prior-knowledge h2c, frames and streams, flow control, HPACK, and static files.
+
+### 0.4: gRPC
+
+Two profiles, unary calls over cleartext h2 and over TLS. Needs protobuf encoding, unary calls, and
+gRPC's status codes and trailers on top of HTTP/2.
+
+### 0.5: HTTP/3
+
+Two profiles, baseline and static files over QUIC. Last because QUIC is the most work for the
+least weight: its own transport over UDP, loss recovery and congestion control, and TLS 1.3 inside
+it.
 
 ## Later
 
-- Handlers that wait for more than timers: database drivers and outgoing requests that do not block.
-- Streaming bodies, static files and WebSocket.
-- HTTP/2, then HTTP/3.
-- A stable API and tagged releases, once Blood itself is stable enough to promise them.
+- Handlers that wait for more than timers: database drivers and outgoing requests that do not
+  block. HttpArena ranks its database profiles on a board of their own, outside the composite.
+- The gateway profiles, which build on HTTP/2 and HTTP/3.
+- Streaming bodies.
+- 1.0: a stable API, once Blood itself is stable enough to promise one.
