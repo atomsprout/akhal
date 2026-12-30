@@ -287,9 +287,22 @@ priv fn quoted(value: [u8], key: str) -> str {
 /// The cookie `name` as the client sent it, its quotes taken off. Send one with
 /// `c.set("Set-Cookie", "name=value; Path=/; HttpOnly; Secure; SameSite=Lax")`.
 pub fn Ctx.cookie<S>(c: Ctx<S>, name: str) -> Option<str> {
-    let all: str = c.header("cookie")?
-    let b: [u8] = all
+    let lines: [u8] = c.header_lines()
     let want: [u8] = name
+    let line: u64 = 0
+    // HTTP/2 and HTTP/3 clients may send each cookie in a line of its own.
+    while line < lines.len {
+        let end: u64 = std.bytes.find_byte(lines, line, lines.len, '\n')
+        let colon: u64 = std.bytes.find_byte(lines, line, end, ':')
+        if colon < end && std.bytes.eq_ignore_ascii_case(lines, line, colon, "cookie") {
+            if cookie_in(std.bytes.trim_ascii(lines[colon + 1..end]), want) is .Some(v) { return .Some(v) }
+        }
+        line = end + 1
+    }
+    .None
+}
+
+priv fn cookie_in(b: [u8], want: [u8]) -> Option<str> {
     let at: u64 = 0
     while at < b.len {
         let end: u64 = std.bytes.find_byte(b, at, b.len, ';')

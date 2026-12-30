@@ -75,6 +75,9 @@ blood test
 blood build hello.main -o hello --opt 3 --lto full   # for speed
 ```
 
+With another package, such as Blood's own `bsqlite`, `deps` gets one more line, and `grants` stays as it
+is: `Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }`.
+
 On a Mac, work in a Linux container: Akhal does not run on macOS.
 
 ## Learn it

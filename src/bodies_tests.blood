@@ -185,6 +185,7 @@ test "a cookie is found by its whole name" {
         r.get("/", cookies)
         let c: Ctx<u64> = build(0, r)?
         assert c.exchange("GET / HTTP/1.1\r\nHost: a\r\nCookie: aa=0; a=1=2;b=\"x y\" ; d\r\n\r\n").ends_with("1=2,x y,-")
+        assert c.exchange("GET / HTTP/1.1\r\nHost: a\r\nCookie: a=1\r\nX: b=3\r\ncookie: c=2\r\n\r\n").ends_with("1,-,2")
         assert c.exchange("GET / HTTP/1.1\r\nHost: a\r\n\r\n").ends_with("-,-,-")
     }
 }

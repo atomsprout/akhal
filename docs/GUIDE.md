@@ -126,8 +126,12 @@ serves others meanwhile.
 
 Make it the last thing the handler does. `then` finds the same request, parameters and body, and what
 was given to `c.keep`. Status and headers set before the wait are kept, a body is not. Code after
-`c.next()` in middleware runs before the wait. A handler cannot name itself, or two each other, as
-`then`: that is what `again` is for.
+`c.next()` in middleware runs before the wait. The middleware does not run
+again.
+
+A handler cannot name itself, or two each other, as `then`. `c.again(ms)` runs the same one once more,
+and `c.current()` is the handler that runs now, to give to `task` or `fetch`. One that takes several
+turns says with `c.keep` which is next; [the example below](#a-stream-that-asks-a-database) does.
 
 ### Other servers
 
@@ -197,7 +201,7 @@ not before. [`examples/notes`](../examples/notes/main.blood) is a JSON API over 
 ### Time and random bytes
 
 `c.now()` is the time in seconds since 1970, and `c.random(n)` gives bytes fit for keys and session
-names.
+names, as a `Vec<u8>`: `std.enc.hex_str(c.random(16))`.
 
 ## Streaming
 
@@ -219,6 +223,29 @@ fn story(mut c: akhal.Ctx<State>) {
 For server-sent events, stream `text/event-stream` and write with `c.event(name, data)`; the name may be
 empty. A wait is not over before the client has taken what was sent, so a slow client holds up its own
 stream and nothing piles up. The body is not compressed.
+
+### A stream that asks a database
+
+Every turn of this handler but the first has the answer to a task. The stream begins once it is known
+that there is something to tell, so that a 404 is still possible:
+
+```blood
+fn live(mut c: akhal.Ctx<State>) {
+    let turn: str = c.kept()
+    if turn == "" || turn == "ask" {
+        c.keep(if turn == "" { "first" } else { "next" })
+        let id: str = c.param("id") ?? ""
+        c.task("count", id, c.current())
+        return
+    }
+    // "first" or "next": the task is done.
+    if c.reply_status() != 200 { if turn == "first" { c.text(404, "no such thing\n") }; return }
+    if turn == "first" { c.set("Cache-Control", "no-store"); c.stream(200, "text/event-stream") }
+    c.event("count", std.text.from_utf8_lossy(c.reply_body()))
+    c.keep("ask")
+    c.again(1000)
+}
+```
 
 ## Forms and uploads
 
@@ -343,6 +370,35 @@ test "ada is greeted" {
 
 Waits take no time there. `c.stub_reply(200, body)`, before `exchange`, is what the next `fetch` or
 `task` is answered with, and `c.stub_reply(0, "timed out")` is none.
+
+## Signatures
+
+What the tables above leave out, for `c: Ctx<S>`:
+
+```blood
+fn after(ms: u64, then: fn(mut Ctx<S>))
+fn again(ms: u64)
+fn current() -> fn(mut Ctx<S>)
+fn fetch(move f: Fetch, then: fn(mut Ctx<S>))
+fn task(name: str, input: [u8], then: fn(mut Ctx<S>))
+fn reply_status() -> u16
+fn reply_error() -> str
+fn reply_header(name: str) -> Option<str>
+fn reply_body() -> [u8]
+fn reply_json<S, T: std.Json>() -> T fails { std.json.Bad }
+fn keep(text: str)
+fn kept() -> str
+fn now() -> i64
+fn random(n: u64) -> Vec<u8>
+fn stream(status: u16, kind: str)
+fn write(piece: [u8])
+fn event(event: str, data: str)
+fn message() -> [u8]
+fn send_message(text: bool, payload: [u8])
+fn stub_reply(status: u16, body: str)
+```
+
+`blood map 'akhal.*' --sig` lists everything, with the version you have.
 
 ## Options
 
