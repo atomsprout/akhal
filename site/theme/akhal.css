@@ -1,0 +1,230 @@
+/* The look of the site: the Akhal-Teke's metallic sheen over a dark coat. The palette is a dark
+   bay for the background, sand for the text and gold for everything that leads the eye. */
+
+:root {
+    --akhal-gold: #d8a24a;
+    --akhal-gold-bright: #f3d68f;
+    --akhal-copper: #b26a2c;
+    --akhal-sand: #e9ddc6;
+    --akhal-bay: #16120d;
+    --akhal-bay-soft: #1f1a13;
+    --akhal-parchment: #f6f0e3;
+    --akhal-ink: #2a2118;
+}
+
+html {
+    --content-max-width: 56em;
+    --mono-font: "SFMono-Regular", "JetBrains Mono", Menlo, Consolas, monospace;
+    --code-font-size: 0.875em;
+}
+
+/* ---- the dark coat, the site's own look */
+
+html.coal {
+    --bg: var(--akhal-bay);
+    --fg: var(--akhal-sand);
+    --links: var(--akhal-gold);
+    --inline-code-color: var(--akhal-gold-bright);
+    --sidebar-bg: #100d09;
+    --sidebar-fg: #c9bda6;
+    --sidebar-non-existant: #6d6252;
+    --sidebar-active: var(--akhal-gold);
+    --sidebar-spacer: #2e261b;
+    --sidebar-header-border-color: #2e261b;
+    --scrollbar: #4a3d2b;
+    --icons: #8d7f68;
+    --icons-hover: var(--akhal-gold);
+    --theme-hover: #2a2217;
+    --theme-popup-bg: var(--akhal-bay-soft);
+    --theme-popup-border: #3a2f20;
+    --quote-bg: #1c1710;
+    --quote-border: var(--akhal-copper);
+    --table-border-color: #352b1e;
+    --table-header-bg: #241d14;
+    --table-alternate-bg: #1a1510;
+    --searchbar-bg: #1c1710;
+    --searchbar-fg: var(--akhal-sand);
+    --searchbar-border-color: #3a2f20;
+    --searchresults-li-bg: #1c1710;
+    --searchresults-border-color: #3a2f20;
+    --searchresults-header-fg: var(--akhal-gold);
+    --search-mark-bg: #6a4a16;
+    --warning-border: var(--akhal-gold);
+    --color-scheme: dark;
+}
+
+/* ---- the light coat, for daylight */
+
+html.light {
+    --bg: var(--akhal-parchment);
+    --fg: var(--akhal-ink);
+    --links: #96601d;
+    --inline-code-color: #8a4f17;
+    --sidebar-bg: #efe6d3;
+    --sidebar-fg: #4a3d2b;
+    --sidebar-active: #96601d;
+    --sidebar-spacer: #ded2ba;
+    --sidebar-header-border-color: #ded2ba;
+    --scrollbar: #c3b398;
+    --icons: #9a8a74;
+    --icons-hover: #96601d;
+    --theme-hover: #e5d9c2;
+    --quote-bg: #efe6d3;
+    --quote-border: #c9a461;
+    --table-border-color: #ded2ba;
+    --table-header-bg: #e8dcc5;
+    --table-alternate-bg: #f1ead9;
+    --searchbar-bg: #fffaf0;
+    --searchbar-border-color: #ded2ba;
+    --searchresults-li-bg: #efe6d3;
+    --searchresults-border-color: #ded2ba;
+}
+
+/* ---- the sheen: a slow highlight across the title, as the coat has in sunlight */
+
+.content main > h1:first-child {
+    font-size: 2.6em;
+    letter-spacing: -0.015em;
+    margin-block: 0.2em 0.5em;
+    background: linear-gradient(100deg,
+        var(--akhal-copper) 0%, var(--akhal-gold) 28%, var(--akhal-gold-bright) 42%,
+        var(--akhal-gold) 56%, var(--akhal-copper) 100%);
+    background-size: 300% 100%;
+    -webkit-background-clip: text;
+    background-clip: text;
+    color: transparent;
+    animation: akhal-sheen 9s ease-in-out infinite;
+}
+
+/* The heading's text sits in an anchor of its own, which would paint over the sheen. */
+.content main > h1:first-child .header:link,
+.content main > h1:first-child .header:visited {
+    color: inherit;
+    -webkit-text-fill-color: transparent;
+}
+
+@keyframes akhal-sheen {
+    0%, 100% { background-position: 100% 0; }
+    50% { background-position: 0 0; }
+}
+
+/* On parchment the same gold would be too pale to read, so the daylight sheen is darker. */
+html.light .content main > h1:first-child {
+    background-image: linear-gradient(100deg,
+        #7d4e12 0%, #a9731f 28%, #c9992f 42%, #a9731f 56%, #7d4e12 100%);
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .content main > h1:first-child { animation: none; background-position: 40% 0; }
+}
+
+/* The line under the title reads as the subtitle. */
+.content main > h1:first-child + p {
+    font-size: 1.15em;
+    color: var(--akhal-gold);
+}
+html.light .content main > h1:first-child + p {
+    color: #8a5a18;
+    opacity: 0.9;
+    margin-block-end: 1.6em;
+    padding-block-end: 1.4em;
+    border-block-end: 1px solid var(--table-border-color);
+}
+
+/* ---- headings and rules */
+
+.content h2 {
+    margin-block-start: 2.2em;
+    padding-block-end: 0.3em;
+    border-block-end: 1px solid var(--table-border-color);
+    letter-spacing: -0.01em;
+}
+
+.content h3 { margin-block-start: 1.8em; }
+
+.content h2, .content h3, .content h4 { color: var(--akhal-gold); }
+.content h2 .header:link, .content h2 .header:visited,
+.content h3 .header:link, .content h3 .header:visited,
+.content h4 .header:link, .content h4 .header:visited { color: inherit; }
+html.light .content h2, html.light .content h3, html.light .content h4 { color: #7d4e12; }
+
+/* ---- text */
+
+.content { line-height: 1.65; }
+.content p, .content li { max-width: 46em; }
+
+.content a { text-decoration-thickness: 1px; text-underline-offset: 3px; }
+.content a:hover { color: var(--akhal-gold-bright); }
+html.light .content a:hover { color: #b26a2c; }
+
+/* ---- code, in the same warm dark as the page rather than the stock blue-grey */
+
+.content pre {
+    background: transparent;
+    padding: 0;
+}
+.content pre > code {
+    display: block;
+    padding: 0.9em 1.1em;
+    border: 1px solid var(--table-border-color);
+    border-radius: 6px;
+}
+.content pre > .buttons button { border-radius: 4px; }
+.content code { border-radius: 3px; }
+
+html.coal .content pre > code,
+html.coal code.hljs { background: #1b150e; }
+html.light .content pre > code,
+html.light code.hljs { background: #fbf6ea; }
+
+html.coal .hljs-keyword, html.coal .hljs-selector-tag, html.coal .hljs-literal { color: #e0996a; }
+html.coal .hljs-string, html.coal .hljs-regexp { color: #c9bd6a; }
+html.coal .hljs-number, html.coal .hljs-built_in { color: #d8a24a; }
+html.coal .hljs-title, html.coal .hljs-section, html.coal .hljs-name { color: #f0d08a; }
+html.coal .hljs-comment { color: #7d705c; }
+html.coal .hljs-type, html.coal .hljs-attr, html.coal .hljs-variable { color: #b9c7a8; }
+
+/* ---- tables: the numbers are the point, so give them room and a steady rhythm */
+
+.content table {
+    border-collapse: collapse;
+    margin-block: 1.4em;
+    font-variant-numeric: tabular-nums;
+}
+.content table th {
+    font-weight: 600;
+    color: var(--akhal-gold);
+    letter-spacing: 0.02em;
+}
+html.light .content table th { color: #7d4e12; }
+.content table td, .content table th { padding: 0.45em 0.9em; }
+
+/* ---- the sidebar and the bar above */
+
+.sidebar .sidebar-scrollbox { padding-block-start: 1.2em; }
+.chapter li.chapter-item { line-height: 1.5; margin-block: 0.35em; }
+.chapter li a.active { font-weight: 600; }
+.menu-title { font-weight: 600; letter-spacing: 0.04em; color: var(--akhal-gold); opacity: 0.9; }
+html.light .menu-title { color: #7d4e12; }
+
+/* A horseshoe beside the name, for the breed the framework is named after. */
+.menu-title::before {
+    content: "";
+    display: inline-block;
+    width: 1em;
+    height: 1em;
+    margin-inline-end: 0.55em;
+    vertical-align: -0.12em;
+    background: center / contain no-repeat
+        url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Cpath d='M28 78 A26 28 0 1 1 72 78' fill='none' stroke='%23d8a24a' stroke-width='15' stroke-linecap='round'/%3E%3C/svg%3E");
+}
+html.light .menu-title::before {
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Cpath d='M28 78 A26 28 0 1 1 72 78' fill='none' stroke='%237d4e12' stroke-width='15' stroke-linecap='round'/%3E%3C/svg%3E");
+}
+
+/* ---- blockquote: used for the prototype notice */
+
+.content blockquote {
+    border-inline-start: 3px solid var(--quote-border);
+    border-radius: 0 4px 4px 0;
+}

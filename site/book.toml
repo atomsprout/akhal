@@ -13,6 +13,9 @@ create-missing = false
 
 [output.html]
 git-repository-url = "https://github.com/atomsprout/akhal"
+additional-css = ["theme/akhal.css"]
+default-theme = "coal"
+preferred-dark-theme = "coal"
 # Served at the root of https://akhal.dev, which the 404 page needs for its links.
 site-url = "/"
 no-section-label = true
