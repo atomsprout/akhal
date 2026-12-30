@@ -209,3 +209,14 @@ test "a message cannot open while another is still open" {
         assert closed_with(on_wire(mut d, client_frame(0x0, true, "a")), 1002)
     }
 }
+
+test "text of every shape UTF-8 allows is text" {
+    assert is_utf8("")
+    assert is_utf8("hello")
+    assert is_utf8("κόσμε")
+    assert is_utf8("日本語")
+    assert is_utf8([0xf0, 0x9f, 0x90, 0x8e])
+    assert !is_utf8([0xfe])
+    assert !is_utf8([0xc3])
+    assert !is_utf8([0xed, 0xa0, 0x80])
+}
