@@ -45,7 +45,7 @@ ${examples.map(([name, what]) => `- [${name}](${source}examples/${name}/main.blo
 `)
 
 // The speed section and the licence say nothing about how to write an application.
-const readme = read('README.md').replace(/^# Akhal\n/, '').split('\n## Speed')[0].split('\n## Develop')[0].trim()
+const readme = read('README.md').replace(/^!\[.*\n\n/m, '').replace(/^# Akhal\n/, '').split('\n## Speed')[0].split('\n## Develop')[0].trim()
 const skill = read('skills/akhal/SKILL.md').replace(/^---[\s\S]*?\n---\n/, '').replace(/^\s*# .*\n/, '').trim()
 const parts = [
   intro.trim(),

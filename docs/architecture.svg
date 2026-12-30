@@ -1,0 +1,79 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 560" role="img" aria-labelledby="t d" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'DejaVu Sans Mono', monospace">
+<title id="t">How Akhal is built</title>
+<desc id="d">Clients speak HTTP/1.1, HTTP/2, HTTP/3, WebSocket, gRPC or server-sent events to a worker process, one for each CPU. Its event loop, TLS and QUIC turn each request into one context, which passes the router, the middleware and the handler. Handlers wait for other servers, helper processes and timers without a thread. A supervisor starts the workers.</desc>
+<filter id="ink" x="-6%" y="-10%" width="112%" height="120%"><feTurbulence type="fractalNoise" baseFrequency="0.03 0.05" numOctaves="2" seed="7" result="n"/><feDisplacementMap in="SourceGraphic" in2="n" scale="5" xChannelSelector="R" yChannelSelector="G"/></filter>
+<rect width="1280" height="560" fill="#090909"/>
+<g filter="url(#ink)" transform="translate(36 26) scale(.46)" fill="#dc1f3a"><path d="M8 100V34A26 26 0 0 1 60 34V100" fill="none" stroke="#d8a24a" stroke-width="15"/><path d="M34 30C38 43 47 51 47 62a13 13 0 0 1-26 0C21 51 30 43 34 30Z"/><g transform="translate(-16)" fill-rule="evenodd"><path d="M96 100 114 0H140L158 100H136L133 80H121L118 100ZM123.500 62H130.500L127 30Z"/><path d="M165 0H187V38L202 0H225L206 46 226 100H203L190 62 187 69V100H165Z"/><path d="M233 0H255V38H271V0H293V100H271V57H255V100H233Z"/><path d="M300 100 318 0H344L362 100H340L337 80H325L322 100ZM327.500 62H334.500L331 30Z"/><path d="M369 0H391V82H412V100H369Z"/></g></g>
+<text x="1244" y="58" fill="#a89f9a" font-size="18" font-weight="400" text-anchor="end">one process per CPU, one context for every protocol</text>
+<path d="M196 134C240 134 236 279 276 279" fill="none" stroke="#f2b13b" stroke-width="3"/>
+<rect x="36" y="112" width="160" height="44" fill="#f2b13b" filter="url(#ink)"/>
+<text x="116.0" y="140.65" fill="#090909" font-size="19" font-weight="700" text-anchor="middle">HTTP/1.1</text>
+<path d="M196 192C240 192 236 279 276 279" fill="none" stroke="#ff7a45" stroke-width="3"/>
+<rect x="36" y="170" width="160" height="44" fill="#ff7a45" filter="url(#ink)"/>
+<text x="116.0" y="198.65" fill="#090909" font-size="19" font-weight="700" text-anchor="middle">HTTP/2</text>
+<path d="M196 250C240 250 236 279 276 279" fill="none" stroke="#ff6fae" stroke-width="3"/>
+<rect x="36" y="228" width="160" height="44" fill="#ff6fae" filter="url(#ink)"/>
+<text x="116.0" y="256.65" fill="#090909" font-size="19" font-weight="700" text-anchor="middle">HTTP/3</text>
+<path d="M196 308C240 308 236 279 276 279" fill="none" stroke="#a98bff" stroke-width="3"/>
+<rect x="36" y="286" width="160" height="44" fill="#a98bff" filter="url(#ink)"/>
+<text x="116.0" y="314.65" fill="#090909" font-size="19" font-weight="700" text-anchor="middle">WebSocket</text>
+<path d="M196 366C240 366 236 279 276 279" fill="none" stroke="#3fc6dd" stroke-width="3"/>
+<rect x="36" y="344" width="160" height="44" fill="#3fc6dd" filter="url(#ink)"/>
+<text x="116.0" y="372.65" fill="#090909" font-size="19" font-weight="700" text-anchor="middle">gRPC</text>
+<path d="M196 424C240 424 236 279 276 279" fill="none" stroke="#66d08a" stroke-width="3"/>
+<rect x="36" y="402" width="160" height="44" fill="#66d08a" filter="url(#ink)"/>
+<text x="116.0" y="430.65" fill="#090909" font-size="19" font-weight="700" text-anchor="middle">SSE</text>
+<rect x="296" y="94.0" width="604" height="334" fill="#120e0e" stroke="#4a1a22" stroke-width="2"/>
+<rect x="286" y="103.0" width="604" height="334" fill="#120e0e" stroke="#4a1a22" stroke-width="2"/>
+<rect x="276" y="112" width="604" height="334" fill="#120e0e" stroke="#dc1f3a" stroke-width="2"/>
+<text x="300" y="146" fill="#ff5a6c" font-size="20" font-weight="700" text-anchor="start">worker</text>
+<text x="856" y="146" fill="#a89f9a" font-size="16" font-weight="400" text-anchor="end">own listeners, no locks</text>
+<rect x="300" y="168" width="250" height="44" fill="#f2b13b" filter="url(#ink)"/>
+<text x="425.0" y="196.65" fill="#090909" font-size="19" font-weight="700" text-anchor="middle">io_uring | epoll</text>
+<rect x="564" y="168" width="130" height="44" fill="#3fc6dd" filter="url(#ink)"/>
+<text x="629.0" y="196.65" fill="#090909" font-size="19" font-weight="700" text-anchor="middle">TLS 1.3</text>
+<rect x="708" y="168" width="148" height="44" fill="#ff6fae" filter="url(#ink)"/>
+<text x="782.0" y="196.65" fill="#090909" font-size="19" font-weight="700" text-anchor="middle">QUIC</text>
+<path d="M578 212V238" fill="none" stroke="#6b5c58" stroke-width="3"/>
+<path d="M578 244l-7 -11h14z" fill="#6b5c58"/>
+<rect x="300" y="246" width="556" height="66" fill="#1d1616" stroke="#4d4140" stroke-width="2"/>
+<text x="324" y="286" fill="#fff" font-size="22" font-weight="700" text-anchor="start">Ctx</text>
+<text x="832" y="285" fill="#a89f9a" font-size="17" font-weight="400" text-anchor="end">one request, whatever carried it</text>
+<path d="M578 312V336" fill="none" stroke="#6b5c58" stroke-width="3"/>
+<path d="M578 343l-7 -11h14z" fill="#6b5c58"/>
+<rect x="300" y="346" width="140" height="64" fill="#66d08a" filter="url(#ink)"/>
+<text x="370.0" y="384.65" fill="#090909" font-size="19" font-weight="700" text-anchor="middle">router</text>
+<rect x="470" y="346" width="176" height="64" fill="#a98bff" filter="url(#ink)"/>
+<text x="558.0" y="384.65" fill="#090909" font-size="19" font-weight="700" text-anchor="middle">middleware</text>
+<rect x="676" y="346" width="180" height="64" fill="#dc1f3a" filter="url(#ink)"/>
+<text x="766.0" y="385.35" fill="#090909" font-size="21" font-weight="700" text-anchor="middle">handler</text>
+<path d="M440 378H460" fill="none" stroke="#ece7e2" stroke-width="3"/>
+<path d="M469 378l-11 -7v14z" fill="#ece7e2"/>
+<path d="M646 378H666" fill="none" stroke="#ece7e2" stroke-width="3"/>
+<path d="M675 378l-11 -7v14z" fill="#ece7e2"/>
+<text x="300" y="434" fill="#a89f9a" font-size="15" font-weight="400" text-anchor="start">compiled once</text>
+<text x="856" y="434" fill="#a89f9a" font-size="15" font-weight="400" text-anchor="end">your code</text>
+<path d="M880 378C930 378 912 148 954 148" fill="none" stroke="#ff7a45" stroke-width="3"/>
+<path d="M964 148l-11 -7v14z" fill="#ff7a45"/>
+<rect x="966" y="112" width="278" height="72" fill="#120e0e" stroke="#ff7a45" stroke-width="2"/>
+<text x="984" y="142" fill="#ff7a45" font-size="19" font-weight="700" text-anchor="start">c.fetch</text>
+<text x="984" y="168" fill="#d6cfc9" font-size="17" font-weight="400" text-anchor="start">other servers</text>
+<path d="M880 378C930 378 912 234 954 234" fill="none" stroke="#ff6fae" stroke-width="3"/>
+<path d="M964 234l-11 -7v14z" fill="#ff6fae"/>
+<rect x="966" y="198" width="278" height="72" fill="#120e0e" stroke="#ff6fae" stroke-width="2"/>
+<text x="984" y="228" fill="#ff6fae" font-size="19" font-weight="700" text-anchor="start">c.task</text>
+<text x="984" y="254" fill="#d6cfc9" font-size="17" font-weight="400" text-anchor="start">helper processes</text>
+<path d="M880 378C930 378 912 320 954 320" fill="none" stroke="#f2b13b" stroke-width="3"/>
+<path d="M964 320l-11 -7v14z" fill="#f2b13b"/>
+<rect x="966" y="284" width="278" height="72" fill="#120e0e" stroke="#f2b13b" stroke-width="2"/>
+<text x="984" y="314" fill="#f2b13b" font-size="19" font-weight="700" text-anchor="start">c.after</text>
+<text x="984" y="340" fill="#d6cfc9" font-size="17" font-weight="400" text-anchor="start">timers</text>
+<path d="M880 378C930 378 912 406 954 406" fill="none" stroke="#3fc6dd" stroke-width="3"/>
+<path d="M964 406l-11 -7v14z" fill="#3fc6dd"/>
+<rect x="966" y="370" width="278" height="72" fill="#120e0e" stroke="#3fc6dd" stroke-width="2"/>
+<text x="984" y="400" fill="#3fc6dd" font-size="19" font-weight="700" text-anchor="start">app.files</text>
+<text x="984" y="426" fill="#d6cfc9" font-size="17" font-weight="400" text-anchor="start">files kept open</text>
+<rect x="36" y="484" width="1208" height="48" fill="#120e0e" stroke="#4a1a22" stroke-width="2"/>
+<text x="56" y="515" fill="#ff5a6c" font-size="19" font-weight="700" text-anchor="start">supervisor</text>
+<text x="1224" y="514" fill="#a89f9a" font-size="17" font-weight="400" text-anchor="end">starts a worker for each CPU, and another when one traps</text>
+</svg>

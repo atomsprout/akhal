@@ -3,28 +3,39 @@
 <div class="ah-hero wrap">
   <div class="ah-hero-grid">
     <div>
-      <span class="ah-tag"><b>Prototype</b> · Blood 0.0.26 · Linux</span>
-      <p class="name"><span class="sheen">Akhal</span></p>
-      <h1>Express-style routes, at io_uring speed.</h1>
+      <!-- Roughens an edge the way ink on paper does. -->
+      <svg class="ah-filter" width="0" height="0" aria-hidden="true"><filter id="ah-ink" x="-6%" y="-20%" width="112%" height="140%"><feTurbulence type="fractalNoise" baseFrequency="0.035 0.09" numOctaves="2" seed="7" result="n"/><feDisplacementMap in="SourceGraphic" in2="n" scale="5" xChannelSelector="R" yChannelSelector="G"/></filter><filter id="ah-press" x="-4%" y="-6%" width="108%" height="112%"><feTurbulence type="fractalNoise" baseFrequency="0.018 0.024" numOctaves="2" seed="3" result="n"/><feDisplacementMap in="SourceGraphic" in2="n" scale="7" xChannelSelector="R" yChannelSelector="G"/></filter></svg>
+      <h1 class="ah-name">
+        <svg viewBox="16 0 396 100" role="img" aria-label="Akhal">
+          <path class="shoe" d="M24 100 V34 A26 26 0 0 1 76 34 V100"/>
+          <path d="M50 30 C54 43 63 51 63 62 a13 13 0 0 1 -26 0 C37 51 46 43 50 30Z"/>
+          <path fill-rule="evenodd" d="M96 100 114 0H140L158 100H136L133 80H121L118 100ZM123.500 62H130.500L127 30Z"/>
+          <path d="M165 0H187V38L202 0H225L206 46 226 100H203L190 62 187 69V100H165Z"/>
+          <path d="M233 0H255V38H271V0H293V100H271V57H255V100H233Z"/>
+          <path fill-rule="evenodd" d="M300 100 318 0H344L362 100H340L337 80H325L322 100ZM327.500 62H334.500L331 30Z"/>
+          <path d="M369 0H391V82H412V100H369Z"/>
+        </svg>
+      </h1>
       <p class="lede">
-        An HTTP framework for <a href="https://github.com/anomalyco/blood">Blood</a>: routes,
-        middleware and a request context that read like Express, over one worker per core and a
-        shared io_uring buffer ring. HTTP/1.1, HTTP/2, HTTP/3, WebSocket, server-sent events, gRPC
-        and TLS 1.3, from one <code>serve</code>.
+        an <b class="stamp">Express-style</b> HTTP framework for
+        <a href="https://github.com/anomalyco/blood">Blood</a>, at <b class="stamp">io_uring speed</b>.
+        HTTP/1.1, <b class="stamp">HTTP/2</b>, <b class="stamp">HTTP/3</b>, WebSocket, server-sent events,
+        gRPC and TLS 1.3, from one <code>serve</code>.
       </p>
+      <p class="ah-warn"><b>prototype.</b> Blood 0.0.26, Linux. do not use it in production.</p>
+      <div class="install">
+        <span>Read <b>https://akhal.dev/llms-full.txt</b> and build me a web server with Akhal.</span>
+        <button type="button" data-copy="Read https://akhal.dev/llms-full.txt and build me a web server with Akhal.">copy</button>
+      </div>
       <div class="ah-buttons">
         <a class="ah-button ah-first" href="/guide/">Get started</a>
         <a class="ah-button ah-second" href="https://github.com/atomsprout/akhal">View the source</a>
-      </div>
-      <div class="install">
-        <span class="dollar">AI</span>
-        <code>Read https://akhal.dev/llms-full.txt</code>
       </div>
     </div>
 
     <div class="ah-code">
       <div class="head">
-        <i class="dot"></i><i class="dot"></i><i class="dot"></i><span>hello.blood</span>
+        <span>hello.blood</span>
       </div>
 <pre><code><span class="k">namespace</span> hello
 
@@ -40,8 +51,9 @@
     <span class="k">let</span> app: akhal.<span class="t">Routes</span>&lt;<span class="t">State</span>&gt; = akhal.<span class="f">routes</span>()
     app.<span class="f">get</span>(<span class="s">"/hello/{name}"</span>, hello)
     <span class="k">provide</span> { std.sys.<span class="t">Host</span>, akhal.<span class="t">Native</span> } {
-        <span class="k">try</span> { akhal.<span class="f">serve</span>(<span class="t">State</span> { visits: <span class="s">0</span> }, app)?; <span class="s">0</span> }
-        <span class="k">catch</span> { e =&gt; <span class="s">1</span> }
+        <span class="k">try</span> { akhal.<span class="f">serve</span>(<span class="t">State</span> { visits: <span class="s">0</span> }, app)? }
+        <span class="k">catch</span> { e =&gt; <span class="k">return</span> <span class="s">1</span> }
+        <span class="s">0</span>
     }
 }
 </code></pre>
@@ -74,85 +86,86 @@
     One worker process per CPU, each with its own io_uring, its own listeners and no lock between
     them. Nothing in a request's path allocates where it can borrow instead.
   </p>
+  <div class="ah-picture" tabindex="0"><img src="/architecture.svg" width="1280" height="560" loading="lazy" alt="How Akhal is built: six protocols reach one worker process per CPU, where every request becomes one context and passes the router, the middleware and the handler"></div>
   <div class="ah-cards">
     <div class="ah-card">
-      <h3><svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M4 6h7M4 12h16M4 18h11" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>Routes and parameters</h3>
+      <h3>Routes and parameters</h3>
       <p>
         A compiled router with <code>{name}</code> and <code>*rest</code>, matched without
         allocating, and <code>c.param</code> to read what it captured.
       </p>
     </div>
     <div class="ah-card">
-      <h3><svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M4 7h6l4 10h6" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><circle cx="19" cy="7" r="2" stroke="currentColor" stroke-width="2"/></svg>Middleware that composes</h3>
+      <h3>Middleware that composes</h3>
       <p>
         <code>app.wrap(layer)</code> around every route or a group of them, each layer calling
         <code>c.next()</code>, with state of your own in <code>c.state</code>.
       </p>
     </div>
     <div class="ah-card">
-      <h3><svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M12 3v18M5 7l14 10M19 7L5 17" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>io_uring, with epoll behind it</h3>
+      <h3>io_uring, with epoll behind it</h3>
       <p>
         Multishot accept and recv over a shared buffer ring, and the same server on epoll where
         io_uring is not there.
       </p>
     </div>
     <div class="ah-card">
-      <h3><svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>HTTP/2 and h2c</h3>
+      <h3>HTTP/2 and h2c</h3>
       <p>
         Frames, streams, HPACK and flow control. ALPN picks it over TLS; prior knowledge picks it
         on the port that already serves HTTP/1.1.
       </p>
     </div>
     <div class="ah-card">
-      <h3><svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M12 3v9l6 4" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><circle cx="12" cy="12" r="9" stroke="currentColor" stroke-width="2"/></svg>Handlers that wait</h3>
+      <h3>Handlers that wait</h3>
       <p>
         <code>c.fetch</code> asks another server, <code>c.task</code> runs what blocks, a database
         say, in a helper process, and <code>c.after</code> waits. None of them holds a thread.
       </p>
     </div>
     <div class="ah-card">
-      <h3><svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M4 6h10M4 12h16M4 18h6" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>Streams and server-sent events</h3>
+      <h3>Streams and server-sent events</h3>
       <p>
         A response sent piece by piece, for as long as it takes, over HTTP/1.1, HTTP/2 and HTTP/3.
       </p>
     </div>
     <div class="ah-card">
-      <h3><svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M5 19L19 5M9 5h10v10" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>HTTP/3</h3>
+      <h3>HTTP/3</h3>
       <p>
         An optional package, <code>akhal_h3</code>, over ngtcp2 and nghttp3. The same handlers answer,
         and nothing is linked without it.
       </p>
     </div>
     <div class="ah-card">
-      <h3><svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M3 12h4l3 6 4-12 3 6h4" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>WebSocket</h3>
+      <h3>WebSocket</h3>
       <p>
         <code>app.ws(path, handler)</code>: Akhal answers the upgrade and your handler runs once per
         message, on the same connection loop.
       </p>
     </div>
     <div class="ah-card">
-      <h3><svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><circle cx="12" cy="12" r="3" stroke="currentColor" stroke-width="2"/><path d="M12 3v4M12 17v4M3 12h4M17 12h4" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>gRPC</h3>
+      <h3>gRPC</h3>
       <p>
         <code>app.rpc(method, handler)</code>: unary calls over HTTP/2, the message read by field
         number, and the trailers Akhal's to carry.
       </p>
     </div>
     <div class="ah-card">
-      <h3><svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><rect x="5" y="10" width="14" height="10" rx="2" stroke="currentColor" stroke-width="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3" stroke="currentColor" stroke-width="2"/></svg>TLS 1.3</h3>
+      <h3>TLS 1.3</h3>
       <p>
         OpenSSL through a BIO of Akhal's own, so a handshake costs no thread and no copy more than
         it must.
       </p>
     </div>
     <div class="ah-card">
-      <h3><svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M6 3h7l5 5v13H6z" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/><path d="M13 3v5h5" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/></svg>Static files</h3>
+      <h3>Static files</h3>
       <p>
         <code>app.files(prefix, dir)</code> sends the <code>.br</code> or <code>.gz</code> beside a
         file, keeps files open, and sends the new bytes once a file is replaced.
       </p>
     </div>
     <div class="ah-card">
-      <h3><svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M9 4H7a2 2 0 0 0-2 2v4l-2 2 2 2v4a2 2 0 0 0 2 2h2M15 4h2a2 2 0 0 1 2 2v4l2 2-2 2v4a2 2 0 0 1-2 2h-2" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>JSON, forms and gzip</h3>
+      <h3>JSON, forms and gzip</h3>
       <p>
         Typed JSON, forms and uploads, each with a limit, and responses compressed with gzip where
         the client takes it.
@@ -166,7 +179,7 @@
   <p class="sub">The same context carries a request whichever protocol brought it.</p>
   <div class="pair">
     <div class="ah-code">
-      <div class="head"><i class="dot"></i><span>a WebSocket echo</span></div>
+      <div class="head"><span>a WebSocket echo</span></div>
 <pre><code><span class="k">fn</span> <span class="f">echo</span>(<span class="k">mut</span> c: akhal.<span class="t">Ctx</span>&lt;<span class="t">State</span>&gt;) {
     c.<span class="f">echo_message</span>()
 }
@@ -175,7 +188,7 @@ app.<span class="f">ws</span>(<span class="s">"/ws"</span>, echo)
 </code></pre>
     </div>
     <div class="ah-code">
-      <div class="head"><i class="dot"></i><span>a unary gRPC method</span></div>
+      <div class="head"><span>a unary gRPC method</span></div>
 <pre><code><span class="k">fn</span> <span class="f">get_sum</span>(<span class="k">mut</span> c: akhal.<span class="t">Ctx</span>&lt;<span class="t">State</span>&gt;) {
     <span class="k">let</span> a: <span class="t">i64</span> = c.<span class="f">field_i64</span>(<span class="s">1</span>) ?? <span class="s">0</span>
     <span class="k">let</span> b: <span class="t">i64</span> = c.<span class="f">field_i64</span>(<span class="s">2</span>) ?? <span class="s">0</span>
@@ -186,7 +199,7 @@ app.<span class="f">rpc</span>(<span class="s">"/benchmark.BenchmarkService/GetS
 </code></pre>
     </div>
     <div class="ah-code">
-      <div class="head"><i class="dot"></i><span>middleware, and state</span></div>
+      <div class="head"><span>middleware, and state</span></div>
 <pre><code><span class="k">fn</span> <span class="f">server_name</span>(<span class="k">mut</span> c: akhal.<span class="t">Ctx</span>&lt;<span class="t">State</span>&gt;) {
     c.<span class="f">set</span>(<span class="s">"Server"</span>, <span class="s">"akhal"</span>)
     c.<span class="f">next</span>()
@@ -196,7 +209,7 @@ app.<span class="f">wrap</span>(server_name)
 </code></pre>
     </div>
     <div class="ah-code">
-      <div class="head"><i class="dot"></i><span>HTTP, HTTPS and HTTP/3</span></div>
+      <div class="head"><span>HTTP, HTTPS and HTTP/3</span></div>
 <pre><code>akhal.<span class="f">serve</span>(state, app, akhal.<span class="t">Options</span> {
     port: <span class="s">8080</span>,
     tls_port: <span class="s">8443</span>,
@@ -253,9 +266,15 @@ app.<span class="f">wrap</span>(server_name)
     <a class="ah-button ah-second" href="/guide/guide">The guide</a>
     <a class="ah-button ah-second" href="/guide/ai">Write with an AI</a>
   </div>
-  <p class="note">
-    The name is the Akhal-Teke, a horse bred for speed and endurance, and for a coat that catches
-    the light.
+</section>
+
+<section class="wrap ah-horse" id="name">
+  <h2>The name</h2>
+  <p>
+    The Akhal-Teke is a horse of the Turkmen desert, bred for speed and endurance, with a coat that shines
+    like metal. It is often thought to be the horse Han China went to war for, and called
+    <b class="stamp">the one that sweats blood</b>. A framework written in Blood could hardly be named after
+    another.
   </p>
 </section>
 

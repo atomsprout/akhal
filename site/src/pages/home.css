@@ -1,214 +1,117 @@
-/* The Akhal-Teke's colours: a dark bay coat, and the metallic sheen the breed is known for. */
+/* The first page: Blood's black, red and typewriter, with the horse's gold for its shoe alone. */
+.home { font-family: var(--mono); font-size: 15px; }
 .home .wrap { width: min(1120px, calc(100% - 48px)); margin: 0 auto; }
+
+/* A word printed in red ink, whose edges are not quite straight. */
+.home .stamp {
+  position: relative;
+  isolation: isolate;
+  padding: 0 0.4em;
+  color: var(--black);
+  font-weight: 700;
+  text-transform: uppercase;
+  font-size: 0.92em;
+  white-space: nowrap;
+}
+.home .stamp::before {
+  content: "";
+  position: absolute;
+  inset: -0.08em 0 -0.16em;
+  z-index: -1;
+  background: var(--blood);
+  filter: url(#ah-ink);
+}
 
 /* ---- the first screen */
 
-.home .ah-hero { padding: 86px 0 64px; }
+.home .ah-hero { padding: 64px 0; }
 .home .ah-hero-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.05fr); gap: 56px; align-items: center; }
+.home .ah-filter { position: absolute; }
 
-.home .ah-tag {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  padding: 5px 12px;
-  border: 1px solid var(--line);
-  border-radius: 999px;
-  font-size: 13px;
-  color: var(--sand-dim);
-  background: var(--bay-soft);
-}
-.home .ah-tag b { color: var(--gold); font-weight: 600; }
+.home .ah-name { margin: 0; line-height: 0; }
+.home .ah-name svg { width: min(400px, 100%); height: auto; fill: var(--blood); overflow: visible; filter: url(#ah-press); }
+.home .ah-name .shoe { fill: none; stroke: var(--gold); stroke-width: 15; }
 
-.home .name {
-  margin: 20px 0 0;
-  font-size: clamp(52px, 8vw, 86px);
-  line-height: 1;
-  letter-spacing: -0.035em;
-  font-weight: 760;
-}
-
-.home h1 {
-  margin: 10px 0 0;
-  font-size: clamp(25px, 3.4vw, 34px);
-  line-height: 1.18;
-  letter-spacing: -0.02em;
-  font-weight: 600;
-  color: var(--sand);
-}
-.home .name .sheen {
-  background: linear-gradient(100deg, var(--gold) 10%, var(--gold-bright) 40%, #fff6e0 50%,
-    var(--gold-bright) 60%, var(--copper) 90%);
-  background-size: 220% 100%;
-  -webkit-background-clip: text;
-  background-clip: text;
-  color: transparent;
-  animation: sheen 9s ease-in-out infinite;
-}
-@keyframes sheen {
-  0%, 100% { background-position: 100% 0; }
-  50% { background-position: 0 0; }
-}
-@media (prefers-reduced-motion: reduce) {
-  .home .name .sheen { animation: none; }
-}
-
-.home .lede { margin: 20px 0 0; font-size: 19px; color: var(--sand-dim); max-width: 34em; }
-
-.home .ah-buttons { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 30px; }
-
-.home .ah-button {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  padding: 11px 20px;
-  border-radius: 10px;
-  font-weight: 600;
-  font-size: 15px;
-  border: 1px solid transparent;
-}
-.home .ah-button.ah-first {
-  background: linear-gradient(180deg, var(--gold-bright), var(--gold));
-  color: var(--ink);
-  box-shadow: 0 1px 0 rgba(255, 255, 255, 0.35) inset, 0 8px 24px rgba(216, 162, 74, 0.22);
-}
-.home .ah-button.ah-first:hover { text-decoration: none; filter: brightness(1.06); }
-.home .ah-button.ah-second { border-color: var(--line); color: var(--sand); background: var(--bay-soft); }
-.home .ah-button.ah-second:hover { text-decoration: none; border-color: var(--gold); }
+.home .lede { margin: 34px 0 0; font-size: 16.5px; line-height: 1.85; max-width: 36em; }
+.home .lede code { font-size: 0.95em; }
+.home .ah-warn { margin: 18px 0 0; color: var(--dim); }
+.home .ah-warn b { color: var(--blood-bright); font-weight: 400; }
 
 .home .install {
   margin-top: 26px;
   display: flex;
   align-items: center;
-  gap: 10px;
-  font-family: var(--mono);
+  justify-content: space-between;
+  gap: 18px;
+  padding: 14px 16px;
+  background: var(--card);
   font-size: 14px;
-  color: var(--sand-dim);
 }
-.home .install code { color: var(--sand); }
-.home .install .dollar { color: var(--copper); }
+.home .install b { color: var(--blood-bright); font-weight: 400; overflow-wrap: anywhere; }
+.home .install button { flex: none; min-width: 5em; padding: 4px; border: 0; background: none; color: var(--dim); font: inherit; cursor: pointer; }
+.home .install button:hover { color: var(--paper); }
 
-/* ---- code cards */
+.home .ah-buttons { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 24px; }
+.home .ah-button { padding: 10px 18px; border: 1px solid var(--blood); font-weight: 700; font-size: 14px; }
+.home .ah-button:hover { text-decoration: none; }
+.home .ah-button.ah-first { background: var(--blood); color: var(--black); }
+.home .ah-button.ah-first:hover { background: var(--blood-bright); border-color: var(--blood-bright); }
+.home .ah-button.ah-second { border-color: var(--line); color: var(--paper); }
+.home .ah-button.ah-second:hover { border-color: var(--blood); }
+.home a:focus-visible, .home button:focus-visible { outline: 2px solid var(--gold); outline-offset: 3px; }
 
-.home .ah-code {
-  border: 1px solid var(--line);
-  border-radius: var(--radius);
-  background: #15110b;
-  overflow: hidden;
-  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.45);
-}
-.home .ah-code .head {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 10px 14px;
-  border-bottom: 1px solid var(--line);
-  background: var(--bay-soft);
-  font-family: var(--mono);
-  font-size: 12.5px;
-  color: var(--sand-dim);
-}
-.home .ah-code .dot { width: 9px; height: 9px; border-radius: 50%; background: #3a2d1c; }
-.home .ah-code .head span { margin-left: 6px; }
-.home .ah-code pre {
-  margin: 0;
-  padding: 18px 20px;
-  overflow-x: auto;
-  font-family: var(--mono);
-  font-size: 13.5px;
-  line-height: 1.6;
-}
-.home .ah-code code { color: #e4d8bf; }
-.home .k { color: #e0a94f; }
-.home .f { color: #9fc37a; }
-.home .s { color: #d98f6a; }
-.home .c { color: #6f6350; font-style: italic; }
-.home .t { color: #c7a2d6; }
+/* ---- code */
+
+.home .ah-code { min-width: 0; border: 1px solid var(--line); background: #0d0b0b; }
+.home .ah-code .head { padding: 9px 16px; border-bottom: 1px solid var(--line); font-size: 12.5px; color: var(--dim); }
+.home .ah-code pre { margin: 0; padding: 16px; overflow-x: auto; background: none; font-size: 13px; line-height: 1.65; }
+.home .ah-code code { border: 0; padding: 0; background: none; color: #e6dfd9; }
+.home .k { color: var(--blood-bright); }
+.home .f { color: #fff; }
+.home .s { color: var(--gold); }
+.home .c { color: var(--faint); }
+.home .t { color: #f3b9b4; }
+
+/* The picture is wide: a narrow screen scrolls it, so that its words stay legible. */
+.home .ah-picture { margin: 34px 0 0; overflow-x: auto; }
+.home .ah-picture img { display: block; width: 100%; min-width: 760px; }
 
 /* ---- the numbers */
 
-.home .numbers {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 1px;
-  border: 1px solid var(--line);
-  border-radius: var(--radius);
-  background: var(--line);
-  overflow: hidden;
-  margin: 10px 0 0;
-}
-.home .number { background: var(--bay-card); padding: 22px 20px; }
-.home .number .big {
-  font-size: 30px;
-  font-weight: 700;
-  letter-spacing: -0.02em;
-  color: var(--gold-bright);
-  font-variant-numeric: tabular-nums;
-}
-.home .number .ah-small { font-size: 13.5px; color: var(--sand-dim); margin-top: 4px; }
+.home .numbers { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 32px; margin-top: 64px; }
+.home .number { border-top: 3px solid var(--blood); padding-top: 14px; }
+.home .number .big { font-size: 30px; line-height: 1.2; font-weight: 700; letter-spacing: -0.04em; font-variant-numeric: tabular-nums; }
+.home .number .ah-small { margin-top: 6px; font-size: 13px; line-height: 1.6; color: var(--dim); }
 
 /* ---- sections */
 
-.home section { padding: 72px 0; }
-.home section + section { border-top: 1px solid rgba(50, 39, 24, 0.5); }
+.home section { padding: 64px 0; border-top: 1px solid var(--line); }
+.home h2 { margin: 0; font: 700 22px/1.3 var(--mono); text-transform: uppercase; }
+.home .sub { margin: 12px 0 0; color: var(--dim); max-width: 66ch; }
 
-.home h2 {
-  margin: 0;
-  font-size: clamp(26px, 3.4vw, 34px);
-  letter-spacing: -0.02em;
-  font-weight: 680;
-}
-.home .sub { margin: 12px 0 0; color: var(--sand-dim); max-width: 60ch; }
+.home .ah-cards { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 34px 40px; margin-top: 40px; }
+.home .ah-card h3 { margin: 0 0 8px; font: 700 15px/1.5 var(--mono); color: var(--blood-bright); }
+.home .ah-card p { margin: 0; color: var(--dim); font-size: 14px; line-height: 1.75; }
+.home .ah-card code { font-size: 13px; padding: 0; border: 0; background: none; color: var(--paper); }
 
-.home .ah-cards {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 18px;
-  margin-top: 34px;
-}
-.home .ah-card {
-  border: 1px solid var(--line);
-  border-radius: var(--radius);
-  background: linear-gradient(180deg, var(--bay-card), #191309);
-  padding: 22px;
-}
-.home .ah-card h3 {
-  margin: 0 0 8px;
-  font-size: 17px;
-  font-weight: 640;
-  display: flex;
-  align-items: center;
-  gap: 9px;
-}
-.home .ah-card h3 svg { width: 17px; height: 17px; color: var(--gold); flex: none; }
-.home .ah-card p { margin: 0; color: var(--sand-dim); font-size: 15px; }
-.home .ah-card code { font-family: var(--mono); font-size: 13px; color: var(--gold-bright); }
+.home .pair { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; gap: 18px; margin-top: 34px; }
 
-.home .pair {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  align-items: start;
-  gap: 18px;
-  margin-top: 34px;
-}
-
-.home table {
-  width: 100%;
-  border-collapse: collapse;
-  margin-top: 30px;
-  font-size: 15px;
-  font-variant-numeric: tabular-nums;
-}
-.home th, .home td { padding: 11px 14px; border-bottom: 1px solid var(--line); text-align: right; }
+.home table { display: table; width: 100%; border-collapse: collapse; margin-top: 30px; font-size: 14px; font-variant-numeric: tabular-nums; }
+.home tr, .home thead tr, .home tbody tr:nth-child(2n) { background: none; }
+.home th, .home td { padding: 10px 14px 10px 0; border: 0; border-bottom: 1px solid var(--line); text-align: right; }
+.home th:last-child, .home td:last-child { padding-right: 0; }
 .home th:first-child, .home td:first-child { text-align: left; }
-.home thead th { color: var(--gold); font-weight: 600; font-size: 13.5px; letter-spacing: 0.02em; }
-.home tbody td.us { color: var(--sand-dim); }
-.home tbody tr td:nth-child(2) { color: var(--gold-bright); font-weight: 600; }
-.home .note { margin-top: 14px; font-size: 13.5px; color: #8d8270; }
+.home thead th { color: var(--dim); font-weight: 400; font-size: 13px; }
+.home tbody td:first-child { color: var(--dim); }
+.home tbody td:last-child { white-space: nowrap; color: var(--blood-bright); font-weight: 700; }
+.home .note { margin-top: 16px; font-size: 13px; line-height: 1.75; color: var(--faint); max-width: 90ch; }
+.home section { scroll-margin-top: 40px; }
+.home .ah-horse p { margin: 16px 0 0; max-width: 66ch; line-height: 1.95; }
 
 @media (max-width: 900px) {
+  .home .ah-hero { padding: 40px 0; }
   .home .ah-hero-grid { grid-template-columns: minmax(0, 1fr); gap: 36px; }
-  .home .numbers { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .home .numbers { grid-template-columns: repeat(2, minmax(0, 1fr)); margin-top: 44px; }
   .home .ah-cards, .home .pair { grid-template-columns: minmax(0, 1fr); }
-  .home .ah-hero { padding: 54px 0 40px; }
+  .home section { padding: 48px 0; }
 }
-

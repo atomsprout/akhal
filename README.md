@@ -6,6 +6,8 @@ HTTP/1.1, HTTP/2, HTTP/3, WebSocket, server-sent events, gRPC and TLS 1.3, from 
 > **Prototype.** Blood is pre-alpha and Akhal is young: APIs will change, and neither belongs in
 > production yet. Linux only.
 
+![How Akhal is built: six protocols reach one worker process per CPU, where every request becomes one context and passes the router, the middleware and the handler](docs/architecture.svg)
+
 ```blood
 namespace hello
 
@@ -34,7 +36,8 @@ pub fn main() -> u8 {
 }
 ```
 
-The name is from the Akhal-Teke, a horse breed known for speed and endurance.
+The name is from the Akhal-Teke, a horse breed known for speed and endurance, and often thought to be the
+"blood-sweating" horse of Han China.
 
 ## Install
 

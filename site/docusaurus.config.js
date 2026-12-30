@@ -1,7 +1,19 @@
 // The project's site at https://akhal.dev, built by site/build.sh and published to GitHub Pages
 // by .github/workflows/pages.yml. The guide's pages are the repository's own Markdown, copied
 // into docs/ by that script; the blog and the first page live here.
-import { themes } from 'prism-react-renderer'
+
+// The first page's colours for code, in the guide as well.
+const code = {
+  plain: { color: '#e6dfd9', backgroundColor: '#0d0b0b' },
+  styles: [
+    { types: ['keyword', 'boolean', 'operator-keyword'], style: { color: '#ff5a6c' } },
+    { types: ['string', 'char', 'number', 'attr-value'], style: { color: '#d8a24a' } },
+    { types: ['class-name', 'builtin', 'type-definition'], style: { color: '#f3b9b4' } },
+    { types: ['function', 'function-definition', 'macro'], style: { color: '#ffffff' } },
+    { types: ['comment'], style: { color: '#8a807c' } },
+    { types: ['punctuation', 'operator'], style: { color: '#a89f9a' } },
+  ],
+}
 
 /** @type {import('@docusaurus/types').Config} */
 export default {
@@ -80,8 +92,8 @@ export default {
       copyright: 'MIT licensed. A prototype: APIs will change.',
     },
     prism: {
-      theme: themes.vsDark,
-      darkTheme: themes.vsDark,
+      theme: code,
+      darkTheme: code,
       additionalLanguages: ['rust', 'bash', 'json', 'toml'],
     },
   },
