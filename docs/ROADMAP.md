@@ -58,10 +58,16 @@ interleaved runs, 2026-12-30):
 | json-tls | 13.9 | 12.1 | ✗ | 13.7 | – | 12.7 |
 | 8gbit | 46.6 | 51.4 | ✗ | 54.3 | 53.1 | 48.4 |
 | latency-10k | 12.5 | 12.2 | 12.7 | 13.8 | 15.8 | 12.0 |
+| latency-1m, scaled | 11.0 | 12.2 | 12.8 | 12.7 | 14.0 | 10.9 |
+| latency-1m, scaled: p99 µs | 383 | 420 | 401 | 471 | 1,800 | 1,546 |
+| connections-1m, scaled | 34.9 | 35.0 | – | 39.6 | 40.8 | 33.5 |
+| connections-1m, bytes per connection | 2,295 | 4,563 | – | 7,077 | 13,571 | 1,550 |
 
-A cross (✗) is a test the entry takes but did not answer here: httparena-io_uring's TLS port
-stalled. Akhal costs least in five of the eight; json-tls is the one it is clearly behind, and
-baseline and latency-10k are within the spread of runs.
+The two scaled rows are the median of 4 runs, cut to one CPU as above. A cross (✗) is a test the
+entry takes but did not answer here: httparena-io_uring's TLS port stalled. Akhal costs least in
+five of the eight throughput tests and has the lowest p99 on latency-1m; json-tls is the one it is
+clearly behind, and baseline, latency-10k and both scaled CPU rows are within the spread of runs.
+necronomicon holds a connection in less memory: 1.6 KB against Akhal's 2.3 KB.
 
 ## Done
 
@@ -93,8 +99,9 @@ baseline and latency-10k are within the spread of runs.
 
 1. **Optimise further.** Candidates:
    - fewer copies between the ring, OpenSSL and the send buffer for large TLS bodies;
-   - json-tls, the one test where the leading frameworks cost clearly less, about 1.8 µs behind: the handler's copies of the products take about 0.7 µs,
-     and the kernel and OpenSSL about 8 µs together;
+   - json-tls, the one test where the leading frameworks cost clearly less: the entry no longer
+     copies the products (12.9 to 12.3 µs, after the table above was measured), and the kernel and
+     OpenSSL take about 8 µs together;
    - memory per held connection, 2.3 KB against 1.6 KB for the least, which counts for a quarter
      of connections-1m;
    - the per-request cost when requests come one at a time, as in latency-1m and connections-1m.
