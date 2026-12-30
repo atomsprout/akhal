@@ -1,0 +1,148 @@
+// What a body may cost to read.
+
+namespace akhal
+
+test "a form is read back, and one of too many fields is refused" {
+    let fields: Vec<Field> = form_fields("a=1&b=hello+world&c=%2Fpath%2F&d", 8)?
+    assert fields.len() == 4
+    assert same(fields[0].name.view_of(), "a")
+    assert same(fields[1].value.view_of(), "hello world")
+    assert same(fields[2].value.view_of(), "/path/")
+    assert fields[3].value.is_empty()
+
+    let many: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0..64 {
+        if i > 0 { many.push_byte('&') }
+        many.push_str("k")
+        many.push_u64(i)
+        many.push_str("=1")
+    }
+    let refused: bool = try { let _ = form_fields(many.view_of(), 16)?; false } catch { _ => true }
+    assert refused
+}
+
+test "a half-written percent escape is kept as it arrived" {
+    let fields: Vec<Field> = form_fields("a=%zz&b=%2", 4)?
+    assert same(fields[0].value.view_of(), "%zz")
+    assert same(fields[1].value.view_of(), "%2")
+}
+
+test "the parts of a multipart body are counted, and too many are refused" {
+    let kind: str = "multipart/form-data; boundary=----edge"
+    let mark: [u8] = multipart_boundary(kind)
+    assert same(mark, "----edge")
+    assert same(multipart_boundary("multipart/form-data; boundary=\"q\""), "q")
+    assert multipart_boundary("application/json").is_empty()
+
+    let body: std.bytes.Bytes = std.bytes.Bytes.new()
+    for _ in 0..5 {
+        body.push_str("------edge\r\nContent-Disposition: form-data; name=\"f\"\r\n\r\nx\r\n")
+    }
+    body.push_str("------edge--\r\n")
+    assert multipart_count(body.view_of(), mark, 16)? == 5
+    let refused: bool = try { let _ = multipart_count(body.view_of(), mark, 3)?; false } catch { _ => true }
+    assert refused
+}
+
+test "JSON that costs more than it says is turned away" {
+    assert json_shape_ok("{\"a\": [1, 2, {\"b\": \"x\"}]}", 8, 16)
+    assert json_shape_ok("[]", 8, 16)
+    // Nested deeper than the cap.
+    let deep: std.bytes.Bytes = std.bytes.Bytes.new()
+    for _ in 0..40 { deep.push_byte('[') }
+    for _ in 0..40 { deep.push_byte(']') }
+    assert !json_shape_ok(deep.view_of(), 8, 16)
+    assert json_shape_ok(deep.view_of(), 64, 16)
+    // One number of more digits than any number needs.
+    let big: std.bytes.Bytes = std.bytes.Bytes.new()
+    big.push_str("{\"n\":")
+    for _ in 0..40 { big.push_byte('9') }
+    big.push_byte('}')
+    assert !json_shape_ok(big.view_of(), 8, 16)
+    // Digits inside text are text, and brackets inside it are not nesting.
+    assert json_shape_ok("{\"n\":\"9999999999999999999999\"}", 4, 8)
+    assert json_shape_ok("{\"n\":\"[[[[[[[[[[\"}", 2, 8)
+    // Brackets that do not close.
+    assert !json_shape_ok("[1, 2", 8, 16)
+    assert !json_shape_ok("\"open", 8, 16)
+}
+
+test "a compressed body is inflated for the handler, and a bomb is not" {
+  provide { Native } {
+    let app: Ctx<u8> = build(0, routes_for_parse())?
+    app.inflate_cap = 4096
+    // gzip of 64 KiB of zeros inflates past a 4 KiB cap.
+    let zeros: std.bytes.Bytes = std.bytes.Bytes.new()
+    zeros.resize(1 << 16, 0)
+    let room: std.bytes.Bytes = std.bytes.Bytes.new()
+    room.resize(1 << 16, 0)
+    let n: i64 = Native.gzip(zeros.view_of(), mut room.slice_mut(0, 1 << 16))
+    assert n > 0
+    let bomb: [u8] = room.view_range(0, n.to_u64())
+    let said: str = ask(mut app, "gzip", bomb)
+    assert said.starts_with("HTTP/1.1 413")
+
+    // The same body under a cap that holds it is read back whole.
+    app.inflate_cap = 1 << 20
+    let fine: str = ask(mut app, "gzip", bomb)
+    assert fine.starts_with("HTTP/1.1 200")
+    assert fine.contains("65536")
+
+    // A codec this server does not have, and bytes that are not the codec they claim.
+    assert ask(mut app, "br", bomb).starts_with("HTTP/1.1 415")
+    assert ask(mut app, "gzip", "not a gzip stream").starts_with("HTTP/1.1 400")
+  }
+}
+
+/// A route that answers with the length of the body it was given.
+priv fn routes_for_parse() -> Routes<u8> {
+    let r: Routes<u8> = routes()
+    r.post("/parse", { mut c => c.text(200, "read ${c.body().len}") })
+    r
+}
+
+/// One request through `app`, answered.
+priv fn ask(mut app: Ctx<u8>, how: str, body: [u8]) -> str needs { Native } {
+    let wire: std.bytes.Bytes = std.bytes.Bytes.new()
+    wire.push_str("POST /parse HTTP/1.1\r\nHost: t\r\nContent-Encoding: ${how}\r\n")
+    wire.push_str("Content-Length: ${body.len}\r\n\r\n")
+    wire.push_bytes(body)
+    app.rx.clear()
+    app.out.clear()
+    app.rx.push_bytes(wire.view_of())
+    let fed: Fed = feed(mut app, wire.len(), 1 << 20)
+    app.out.view_of().to_str() ?? ""
+}
+
+test "a body too large is read to its end, and answered, and the connection kept" {
+  provide { Native } {
+    let app: Ctx<u8> = build(0, routes_for_parse())?
+    let body: std.bytes.Bytes = std.bytes.Bytes.new()
+    body.resize(300_000, 'x')
+    let wire: std.bytes.Bytes = std.bytes.Bytes.new()
+    wire.push_str("POST /parse HTTP/1.1\r\nHost: t\r\nContent-Length: 300000\r\n\r\n")
+    wire.push_bytes(body.view_of())
+    app.rx.clear()
+    app.out.clear()
+    // The head arrives first, with a little of the body behind it.
+    app.rx.push_bytes(wire.view_range(0, 1000))
+    let first: Fed = feed(mut app, 1000, 65_536)
+    // The answer goes out as soon as the length is known, and the rest of the body is still read.
+    assert (app.out.view_of().to_str() ?? "").starts_with("HTTP/1.1 413")
+    assert first.used == 1000
+    // The rest of it arrives, and only its end brings the answer.
+    app.rx.clear()
+    app.rx.push_bytes(wire.view_range(1000, wire.len()))
+    let rest: Fed = feed(mut app, wire.len() - 1000, 65_536)
+    let said: str = app.out.view_of().to_str() ?? ""
+    assert said.starts_with("HTTP/1.1 413")
+    assert !said.contains("Connection: close")
+    assert rest.used == wire.len() - 1000
+    // And the connection takes the next request as if nothing had happened.
+    app.rx.clear()
+    app.out.clear()
+    app.rx.push_str("POST /parse HTTP/1.1\r\nHost: t\r\nContent-Length: 3\r\n\r\na=1")
+    let after: Fed = feed(mut app, app.rx.len(), 65_536)
+    assert (app.out.view_of().to_str() ?? "").starts_with("HTTP/1.1 200")
+  }
+}

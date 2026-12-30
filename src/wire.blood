@@ -6,6 +6,9 @@ namespace akhal
 pub const MAX_BODY: u64 = 1_048_576
 /// Answers a connection may have waiting before Akhal stops taking its pipelined requests.
 priv const MAX_QUEUED: u64 = 256 * 1024
+/// The most of a body past `max_body` that is read and dropped so its sender can be answered. A
+/// client that says it is sending more than this is not waited for: it is answered and let go.
+priv const MAX_DROPPED: u64 = 64 * 1024 * 1024
 
 @derive(Copy, Eq, Show)
 priv enum After {
@@ -42,6 +45,15 @@ priv fn feed<S>(mut c: Ctx<S>, have: u64, max_body: u64) -> Fed needs { Native }
         return Fed { used: have, after: .Close }
     }
     let at: u64 = 0
+    // A body this connection is sending only to have it dropped: what arrives is passed over, and
+    // once all of it has, the client hears 413 on a connection that is still there. Telling it
+    // while it is still writing would reach it, if at all, as a connection cut mid-request.
+    if c.dropping != 0 {
+        let drop: u64 = std.num.min(c.dropping, have)
+        c.dropping -= drop
+        at = drop
+        if c.dropping != 0 { return Fed { used: at, after: .More } }
+    }
     while at < have {
         if c.out.len() >= MAX_QUEUED { return Fed { used: at, after: .Paused } }
         let scan: u64 = 0
@@ -66,7 +78,16 @@ priv fn feed<S>(mut c: Ctx<S>, have: u64, max_body: u64) -> Fed needs { Native }
                     }
                     stop = body + used
                 } else {
-                    if head.content_length > max_body { refuse(mut c, 413); return Fed { used: have, after: .Close } }
+                    if head.content_length > max_body {
+                        // What has arrived of it is dropped here, and the rest as it comes.
+                        if head.content_length > MAX_DROPPED { refuse(mut c, 413); return Fed { used: have, after: .Close } }
+                        let here: u64 = std.num.min(head.content_length, have - body)
+                        c.dropping = head.content_length - here
+                        refuse_open(mut c, 413)
+                        if c.dropping != 0 { return Fed { used: body + here, after: .More } }
+                        at = body + here
+                        continue
+                    }
                     if have - body < head.content_length { expect(mut c, head, have == body); break }
                     stop = body + head.content_length
                 }
@@ -90,6 +111,15 @@ priv fn expect<S>(mut c: Ctx<S>, head: http.RequestHead, none_yet: bool) {
     if head.expect_continue && none_yet { c.out.push_str("HTTP/1.1 100 Continue\r\n\r\n") }
 }
 
+/// Answers `status` and keeps the connection, the request having been read in full.
+priv fn refuse_open<S>(mut c: Ctx<S>, status: u16) needs { Native } {
+    reset(mut c)
+    c.head = NO_HEAD
+    c.close = false
+    c.text(status, http.reason(status))
+    write_response(mut c)
+}
+
 priv fn refuse<S>(mut c: Ctx<S>, status: u16) needs { Native } {
     reset(mut c)
     c.head = NO_HEAD
@@ -107,6 +137,7 @@ priv fn reset<S>(mut c: Ctx<S>) {
     c.param_count = 0
     c.squeeze = false
     c.encoded = false
+    c.unpacked = false
 }
 
 /// The path and query of a target that may name a scheme and an authority first.
@@ -150,6 +181,21 @@ priv fn answer<S>(mut c: Ctx<S>) needs { Native } {
     if status == 0 && c.table.is_ws[c.route] { upgrade(mut c); return }
     if status == 0 && !c.table.roots[c.route].is_empty() { send_file(mut c); return }
     if status == 0 && c.table.is_rpc[c.route] { call(mut c); return }
+    // A body the client compressed is inflated here, where the room it may take is this server's
+    // to give, and not in the handler, which is handed what it asked to read.
+    if c.inflate_cap != 0 {
+        let refused: u16 = 0
+        try { c.inflate_body(c.inflate_cap)? } catch {
+            Bodied.TooBig => refused = 413
+            Bodied.Unknown => refused = 415
+            _ => refused = 400
+        }
+        if refused != 0 {
+            c.text(refused, http.reason(refused))
+            write_response(mut c)
+            return
+        }
+    }
     c.step = c.table.starts[c.route]
     c.stop = c.table.starts[c.route + 1]
     c.next()

@@ -28,6 +28,7 @@ pub extern service Native {
     priv fn tls_goodbye(ssl: u64) = "akhal_tls_goodbye"
     priv fn ring_take(ring: u64, slot: u32, mut out: [u8]) = "akhal_ring_take"
     priv fn gzip(body: [u8], mut out: [u8]) -> i64 = "akhal_gzip"
+    priv fn inflate(zlib: i64, body: [u8], mut out: [u8]) -> i64 = "akhal_inflate"
     priv fn tls_rotating(ctx: u64, cert: std.ffi.CStr, key: std.ffi.CStr) -> u64 = "akhal_tls_rotating"
     priv fn mem_used() -> i64 = "akhal_mem_used"
     priv fn outq(fd: i32) -> i64 = "akhal_outq"

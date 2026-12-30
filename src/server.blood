@@ -27,6 +27,9 @@ pub struct Options {
     pub listen: Vec<Listen> = [],
     pub engine: Engine = .Auto,
     pub max_body: u64 = MAX_BODY,
+    /// The most a request body with a `Content-Encoding` may inflate to. 0, the default, leaves
+    /// such a body as it arrived: a server inflates what a client sends only where it means to.
+    pub inflate_body: u64 = 0,
     pub backlog: i32 = 4096,
     /// How long a connection may sit without a request, and how long one request may take to arrive.
     pub idle_ms: u64 = 75_000,
@@ -97,6 +100,8 @@ priv struct Conn {
     /// A WebSocket message this connection has begun and not finished: the kind of its first
     /// frame, and its bytes in `Worker.msgs` at this index less one.
     msg_op: u8 = 0,
+    /// Bytes of an over-long body still to be read and dropped before this client is answered.
+    dropping: u64 = 0,
     msg_joined: bool = false,
     msg: u32 = 0,
     /// Its place in `Worker.parked` plus one while a request waits, and whether the wait is over but
@@ -277,6 +282,7 @@ priv fn digest<S>(mut w: Worker<S>, id: u64, have: u64, own: bool) needs { Nativ
     w.c.ws_route = w.conns[id].ws_route
     // A message of several frames belongs to its connection, not to the worker.
     w.c.msg_op = w.conns[id].msg_op
+    w.c.dropping = w.conns[id].dropping
     w.c.msg_joined = w.conns[id].msg_joined
     if w.conns[id].msg != 0 { std.mem.swap(mut w.c.msg, mut w.msgs[(w.conns[id].msg - 1).to_u64()]) }
     w.c.h2_on = w.conns[id].h2 != 0
@@ -285,6 +291,7 @@ priv fn digest<S>(mut w: Worker<S>, id: u64, have: u64, own: bool) needs { Nativ
     w.conns[id].ws = w.c.ws
     w.conns[id].ws_route = w.c.ws_route
     w.conns[id].msg_op = w.c.msg_op
+    w.conns[id].dropping = w.c.dropping
     w.conns[id].msg_joined = w.c.msg_joined
     if w.c.msg_joined && w.conns[id].msg == 0 { w.conns[id].msg = take_msg(mut w) }
     if w.conns[id].msg != 0 {
@@ -543,6 +550,7 @@ priv fn listener(host: str, port: u16, backlog: i32) -> i32 needs { Native, std.
 /// of `state`.
 pub fn serve<S>(move state: S, r: Routes<S>, o: Options = Options {}) needs { Native, std.sys.Net } fails { ServeError } {
     let c: Ctx<S> = try { build(move state, r)? } catch { e => fail .Route(e) }
+    c.inflate_cap = o.inflate_body
     Native.supervise_begin()
     // One TLS of each kind at most: what they differ in is whether HTTP/2 is offered.
     let tls: u64 = 0

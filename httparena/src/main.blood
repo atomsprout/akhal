@@ -120,6 +120,59 @@ fn echo(mut c: akhal.Ctx<State>) {
     c.bytes(200, "application/octet-stream", body)
 }
 
+/// What `POST /parse` will read, and no more. Each is what the matching attack in HttpArena's
+/// resilience suite tries to make a server pay without limit.
+const PARSE_INFLATED: u64 = 4 * 1024 * 1024
+const PARSE_FIELDS: u64 = 1024
+const PARSE_PARTS: u64 = 1024
+const PARSE_DEPTH: u64 = 64
+const PARSE_DIGITS: u64 = 40
+
+/// `POST /parse`: a body read rather than echoed. It inflates a `gzip` or `deflate` body, and
+/// parses a form, a multipart body or JSON, each under a cap of this server's choosing. The answer
+/// says what was found, so the work is really done and nothing about it is cached.
+fn parse_body(mut c: akhal.Ctx<State>) {
+    let kind: str = c.header("content-type") ?? ""
+    let body: [u8] = c.body()
+    let read: u64 = body.len
+    let found: u64 = 0
+    let shape: str = "octets"
+    if kind.starts_with("application/x-www-form-urlencoded") {
+        shape = "form"
+        found = try { form_count(body)? } catch { _ => { c.text(413, "too many fields"); return } }
+    } else if kind.starts_with("multipart/form-data") {
+        shape = "multipart"
+        let mark: [u8] = akhal.multipart_boundary(kind)
+        found = try { akhal.multipart_count(body, mark, PARSE_PARTS)? } catch {
+            akhal.Bodied.TooBig => { c.text(413, "too many parts"); return }
+            _ => { c.text(400, "no boundary"); return }
+        }
+    } else if kind.starts_with("application/json") {
+        shape = "json"
+        if !akhal.json_shape_ok(body, PARSE_DEPTH, PARSE_DIGITS) {
+            c.text(413, "json nested too deep or a number too long")
+            return
+        }
+        found = json_keys(body)
+    }
+    c.text(200, "${shape} ${found} ${read}")
+}
+
+/// The fields of a form, counted by reading them: the attack is in their number, so the count is
+/// what the handler has to pay for honestly.
+fn form_count(body: [u8]) -> u64 fails { akhal.Bodied } {
+    akhal.form_fields(body, PARSE_FIELDS)?.len()
+}
+
+/// How many fields a JSON object holds at its top, having been decoded.
+fn json_keys(body: [u8]) -> u64 {
+    try {
+        let d: akhal.Document = akhal.Document.new()
+        d.parse(body)?
+        d.len(0)
+    } catch { _ => 0 }
+}
+
 /// Whether the file at `path` is there to be read: the TLS section's certificate directory is
 /// mounted for that section alone, and a listener over a pair that is not there is no listener.
 fn readable(path: str) -> bool needs { std.sys.Fs } {
@@ -140,6 +193,7 @@ pub fn main() -> u8 {
     r.get("/delay/{ms}", delay)
     r.post("/json", reorder_document)
     r.post("/echo", echo)
+    r.post("/parse", parse_body)
     r.ws("/ws", echo_ws)
     r.wrap(akhal.compress)
     r.get("/json/{count}", products)
@@ -176,6 +230,7 @@ pub fn main() -> u8 {
                     akhal.Listen { port: 8443, tls: true, h2: true },
                 ]
             },
+            inflate_body: PARSE_INFLATED,
             max_held: std.num.parse_u64(std.sys.Env.var("MAX_HELD") ?? "") ?? akhal.MAX_HELD,
             cert: std.sys.Env.var("TLS_CERT") ?? "/certs/server.crt",
             key: std.sys.Env.var("TLS_KEY") ?? "/certs/server.key",
