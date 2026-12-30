@@ -34,9 +34,9 @@ pub struct Options {
     /// How long a connection may sit without a request, and how long one request may take to arrive.
     pub idle_ms: u64 = 75_000,
     pub request_ms: u64 = 30_000,
-    /// The memory this server may use before it begins closing the connections holding the most:
-    /// what its cgroup is charged for, kernel socket buffers included. A client that asks a server
-    /// to hold bytes for it and never takes them is not making a request.
+    /// The memory one worker may use before it begins closing the connections holding the most: its
+    /// own, and what the kernel holds to send for it. A client that asks a server to hold bytes for
+    /// it and never takes them is not making a request.
     pub max_held: u64 = MAX_HELD,
 }
 

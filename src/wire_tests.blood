@@ -239,6 +239,7 @@ test "timers come out in order" {
 test "gzip follows Accept-Encoding" {
     for yes in ["gzip, br", "GZIP", "br;q=0, gzip;q=0.5", "*", "*;q=0, gzip", "identity,gzip;q=0.001"] { assert takes_gzip(yes) }
     for no in ["", ",;,", "br", "gzip;q=0", "gzip;q=0.000, *", "*;q=0", "gzip;q=x", "gzipped"] { assert !takes_gzip(no) }
+    assert takes("gzip;q=0, br", "br") && !takes("gzip, br;q=0", "br")
 }
 
 test "a compressed response says so, and only when asked" {

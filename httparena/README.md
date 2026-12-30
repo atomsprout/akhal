@@ -1,7 +1,6 @@
 # akhal
 
-[Akhal](https://github.com/atomsprout/akhal) is an Express-style framework for Blood. This entry has
-**not been submitted** to HttpArena. Its validation passes locally.
+[Akhal](https://github.com/atomsprout/akhal) is an Express-style framework for Blood.
 
 | Profile | Route | What answers |
 |---|---|---|
@@ -23,7 +22,11 @@
 
 - **Type `experimental`**: Akhal has no production use to point to.
 - **Mode `tuned`**: Blood 0.0.26 is pre-alpha, and Akhal is pinned to a commit because it has no
-  stable release. The settings are Akhal's defaults, apart from the allocator.
+  stable release.
+- **Settings that are not Akhal's defaults**: the listeners the profiles name, the allocator below,
+  and `inflate_body`, 4 MiB instead of 0, so that `POST /parse` can read a compressed body; no
+  measured profile sends one. `max_held` is at its default, 384 MiB for each worker, unless the
+  environment sets `MAX_HELD`, which the image does not.
 - **CPU affinity**: Akhal starts one worker per CPU it may use and pins each to its own.
 - **TLS** is OpenSSL. **JSON** of a known type is `std.json`, from Blood's standard library; JSON of
   any shape is Akhal's own `Document`, which holds decoded copies of all keys and strings.

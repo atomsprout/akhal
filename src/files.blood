@@ -91,8 +91,8 @@ priv fn send_file<S>(mut c: Ctx<S>) needs { Native } {
     // A file beside the original, already compressed, is a file read rather than compression.
     let encoding: str = ""
     let accepts: str = c.header("accept-encoding") ?? ""
-    if accepts.contains("br") && open_file(mut c, base, ".br") { encoding = "br" }
-    else if accepts.contains("gzip") && open_file(mut c, base, ".gz") { encoding = "gzip" }
+    if takes(accepts, "br") && open_file(mut c, base, ".br") { encoding = "br" }
+    else if takes(accepts, "gzip") && open_file(mut c, base, ".gz") { encoding = "gzip" }
     else if !open_file(mut c, base, "") { c.text(404, "not found"); write_response(mut c); return }
     c.kind = kind
     if !encoding.is_empty() { c.set("Content-Encoding", encoding) }

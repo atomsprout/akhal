@@ -11,7 +11,10 @@ pub fn compress<S>(mut c: Ctx<S>) {
 }
 
 /// Whether `accept`, the value of `Accept-Encoding`, allows gzip.
-priv fn takes_gzip(accept: [u8]) -> bool {
+priv fn takes_gzip(accept: [u8]) -> bool { takes(accept, "gzip") }
+
+/// Whether `accept`, the value of `Accept-Encoding`, allows `coding`.
+priv fn takes(accept: [u8], coding: str) -> bool {
     let any: bool = false
     let at: u64 = 0
     while at < accept.len {
@@ -19,8 +22,8 @@ priv fn takes_gzip(accept: [u8]) -> bool {
         let semi: u64 = std.bytes.find_byte(accept, at, end, ';')
         let name: [u8] = std.bytes.trim_ascii(accept[at..semi])
         let ok: bool = semi == end || quality(accept[semi + 1..end]) > 0
-        // What names gzip decides, wherever `*` stands.
-        if std.bytes.eq_ignore_ascii_case(name, 0, name.len, "gzip") { return ok }
+        // What names the coding decides, wherever `*` stands.
+        if std.bytes.eq_ignore_ascii_case(name, 0, name.len, coding) { return ok }
         if name.len == 1 && name[0] == '*' { any = ok }
         at = end + 1
     }

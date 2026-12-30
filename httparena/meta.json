@@ -43,5 +43,5 @@
   ],
   "tls_check": true,
   "resilience": true,
-  "maintainers": []
+  "maintainers": ["everettjf"]
 }

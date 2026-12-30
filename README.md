@@ -165,6 +165,25 @@ back with the opcode it arrived with. Akhal answers pings and the close handshak
 request to the route that is no upgrade with 426. The middleware around the route runs for neither
 the upgrade nor the messages.
 
+**gRPC.** `app.rpc("/package.Service/Method", handler)` answers a unary call over HTTP/2. The
+handler reads the message by field number and writes its answer the same way:
+
+```blood
+fn get_sum(mut c: akhal.Ctx<State>) {
+    c.put_i64(1, (c.field_i64(1) ?? 0) + (c.field_i64(2) ?? 0))
+}
+```
+
+`c.field_i64`, `c.field_str` and `c.field_bytes` give an `Option`, and `c.put_i64` and `c.put_bytes`
+write a field; a string is written with `put_bytes`. Akhal carries the framing, the content type
+and the trailers, whose status is always 0. Streaming calls are not supported.
+
+**Bodies from strangers.** `akhal.form_fields(body, max)` reads a form, `akhal.multipart_count(body,
+akhal.multipart_boundary(kind), max)` counts a multipart body's parts, and
+`akhal.json_shape_ok(body, max_depth, max_digits)` says whether JSON is worth parsing; each stops
+at the limit it is given. `inflate_body` in `akhal.Options` lets a `gzip` or `deflate` request body
+inflate to that many bytes.
+
 **Compression.** `app.wrap(akhal.compress)` sends text and JSON as gzip to clients that accept it.
 
 **HTTPS.** Set `tls_port`, `cert` and `key` in `akhal.Options`. OpenSSL does the TLS.
@@ -176,7 +195,9 @@ the upgrade nor the messages.
 requests share belongs in a database.
 
 **Options** and their defaults: `host` 0.0.0.0, `port` 8080, `workers` one per CPU, `max_body`
-1 MiB, `idle_ms` 75,000, `request_ms` 30,000, `backlog` 4096, `engine` `.Auto`. `.Auto` takes
+1 MiB, `inflate_body` 0 (compressed bodies stay as they came), `idle_ms` 75,000, `request_ms` 30,000,
+`backlog` 4096, `max_held` 384 MiB, `engine` `.Auto`. A worker that holds more than `max_held` closes
+the connections that hold the most. `.Auto` takes
 io_uring where the kernel has it and epoll otherwise; `.Epoll` asks for epoll. `serve` fails with
 an `akhal.ServeError` it cannot start, and `build` with an `http.RouteConflict` when two routes
 match the same requests.
@@ -194,8 +215,8 @@ otherwise. `akhal.parse_i64(bytes)` reads a whole number the way the `_i64` acce
 - A handler that traps ends its worker and drops that worker's connections. The supervisor starts
   another.
 
-Missing: HTTP/2 and HTTP/3, WebSocket, streaming, static files, database drivers that do not
-block, and platforms other than Linux. The [roadmap](docs/ROADMAP.md) says what comes next.
+Missing: HTTP/3, streaming bodies and streaming gRPC calls, database drivers that do not block, and
+platforms other than Linux. The [roadmap](docs/ROADMAP.md) says what comes next.
 
 ## Develop
 
@@ -210,7 +231,7 @@ blood build arena.main -o arena && python3 httparena/test.py ./arena
 `src/` is the framework, `native/` the C it calls, `examples/hello` a small application, `bench/`
 the comparison below, `httparena/` an entry for [HttpArena](https://www.http-arena.com) that
 has not been submitted, and `site/` the project's site, made from this README and the roadmap by
-`site/build.sh`, which needs mdBook.
+`site/build.sh`, which needs Node.js.
 
 ## Speed
 

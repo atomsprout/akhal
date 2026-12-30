@@ -60,3 +60,17 @@ test "the file beside it is sent when the client takes it" {
         assert !zipped.ends_with("hello from a file\n")
     }
 }
+
+test "a coding the client refuses is not sent" {
+    provide { Native } {
+        let c: Ctx<u64> = files_app("tests/files")?
+        for no in ["gzip;q=0", "br;q=0, gzip;q=0", "*;q=0", "gzip;q=0, *", "gzipped"] {
+            let answer: str = asked(mut c, "/static/hello.txt", no)
+            assert !answer.contains("Content-Encoding")
+            assert answer.ends_with("hello from a file\n")
+        }
+        for yes in ["br;q=0, gzip", "GZIP", "gzip;q=0.5", "*"] {
+            assert asked(mut c, "/static/hello.txt", yes).contains("Content-Encoding: gzip\r\n")
+        }
+    }
+}

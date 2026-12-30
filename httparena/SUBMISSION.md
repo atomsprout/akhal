@@ -1,7 +1,7 @@
 # Submitting the entry to HttpArena
 
-Everything the pull request needs, as it stands on 2026-12-30. Akhal's own commit at the time of
-writing is `b29c8c5`, which is what `image/package.lock` pins.
+Everything the pull request needs, as it stands on 2026-12-30. The commit of Akhal it is built from
+is the one `image/package.blood` and `image/package.lock` pin.
 
 ## What is submitted
 
@@ -18,16 +18,12 @@ One directory, `frameworks/akhal/`, in [http-arena/httparena](https://github.com
 The repository's `httparena/test.py` is **not** part of the entry: it is how this repository checks
 the entry before the copy, and the upstream repository has no place for it.
 
-## The one thing still blank
+## The one thing still open
 
-`meta.json` has `"maintainers": []`. Put the GitHub username there to be notified of pull requests
-that touch the entry:
-
-```json
-"maintainers": ["your-github-username"]
-```
-
-Nothing else is outstanding.
+Whether `akhal.Document` may answer the `json` profile, since a JSON library by the framework's own
+authors has to be established beyond the framework. It is asked in
+<https://github.com/http-arena/HttpArena/discussions/2228>. If the answer is no, `POST /json` takes
+a `std.json.Value` instead.
 
 ## The steps
 
@@ -68,9 +64,9 @@ The board's own instructions for a new framework are at <https://http-arena.com/
 "type": "experimental", "mode": "tuned", "enabled": true
 ```
 
-- **experimental** because Blood is pre-alpha; the entry is ranked in that league, not the flagship one.
-- **tuned** because the entry sets what a deployment of Akhal would set: one worker per CPU, mimalloc,
-  and the listeners the profiles need. Nothing in it is written for a profile.
+- **experimental** because Akhal has no production use to point to.
+- **tuned** because Blood is a pre-release and Akhal is pinned to a commit, not a release. The
+  settings that are not Akhal's defaults are in the entry's `README.md`.
 
 Twenty profiles, every one of them scored except `static-tls`, which the board keeps as a reference:
 
