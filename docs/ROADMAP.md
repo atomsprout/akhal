@@ -3,8 +3,22 @@
 ## Goal
 
 The fastest web framework that is still pleasant to write in: Express-style routes, middleware and
-context, with first place on [HttpArena](https://www.http-arena.com) as the measure. The project has
-no HttpArena result yet. Its validation passes on Akhal when run locally.
+context, with first place on [HttpArena](https://www.http-arena.com) as the measure. The entry
+is proposed and not merged. Its first run there, on 64 cores (2026-12-30), against the published
+results with engines left out:
+
+| Test | Akhal | Place |
+|---|---:|---:|
+| baseline | 4,298,861 requests/s | 1 of 172 |
+| async | 3,003,821 requests/s | 1 of 164 |
+| json, any shape | 502,119 requests/s | 2 of 38 |
+| connections-1m | 27.5 µs of CPU per request | 4 of 71 |
+| 8gbit | 45.9 µs of CPU per request | 17 of 160 |
+| baseline over HTTP/2, 256 connections | 12,880,179 requests/s | 12 of 73 |
+| static files over HTTP/2, 1,024 connections | 45,601 requests/s | 64 of 71 |
+
+Two things have changed since and have not been measured there again: how static files are answered
+(14, below), and `json`, which used `akhal.Document` and now uses `std.json.Value`, as the review asked.
 
 The protocol suites, run locally through HttpArena's own `spec.sh`:
 
@@ -13,6 +27,7 @@ The protocol suites, run locally through HttpArena's own `spec.sh`:
 | Http11Probe | 170 of 170 |
 | h2spec 2.6.0 | 144 of 145 |
 | autobahn-testsuite 25.10.1 | 244 of 244 |
+| h3spec 0.1.15, run by itself | 76 of 81 |
 
 Its resilience suite, forty-three attacks in a four-gigabyte box: 39 of 43, nothing killed for
 memory and nothing crashed. Eight are `degraded`, where the liveness request does not get in while
@@ -142,12 +157,12 @@ Akhal's 1.89 KB.
     stumbled over was corrected.
 
 14. **What the 64-core machine showed.** On HttpArena's own hardware (2026-12-30) the entry came first
-    of about 170 on baseline and on async, second on json, and first of its family on WebSocket. It
+    of about 170 on baseline and on async, second on json, and near the top on WebSocket. It
     also came 64th of 71 on static files over HTTP/2, which no small machine had shown: each answer
     looked its file up by path, and 64 processes held each other up over the same directory entries.
     Files are kept open now and asked after by descriptor, once for all requests that arrived together.
     With six workers an answer went from 18.6 µs to 6.9 µs. Over HTTP/2, header fields that answers
-    repeat take a byte each: 59 bytes for a small answer became 26.
+    repeat take a byte each: 59 bytes for a small answer became 23.
 
 ## Next
 

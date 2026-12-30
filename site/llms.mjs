@@ -19,7 +19,7 @@ const examples = [
 const intro = `# Akhal
 
 > Akhal is an Express-style HTTP framework for the Blood programming language, for Linux: HTTP/1.1,
-> HTTP/2, WebSocket, server-sent events, gRPC and TLS 1.3 from one \`serve\`. It is a prototype.
+> HTTP/2, HTTP/3, WebSocket, server-sent events, gRPC and TLS 1.3 from one \`serve\`. It is a prototype.
 `
 
 writeFileSync(`${out}/llms.txt`, `${intro}

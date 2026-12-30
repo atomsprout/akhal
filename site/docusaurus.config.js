@@ -15,7 +15,8 @@ export default {
   onBrokenLinks: 'throw',
   onBrokenMarkdownLinks: 'warn',
   i18n: { defaultLocale: 'en', locales: ['en'] },
-  markdown: { mermaid: false },
+  // `.md` is the repository's own Markdown, which GitHub shows too, and not MDX.
+  markdown: { format: 'detect', mermaid: false },
   presets: [
     ['classic', {
       docs: {
@@ -43,7 +44,9 @@ export default {
       title: 'Akhal',
       logo: { alt: 'Akhal', src: 'favicon.svg' },
       items: [
-        { to: '/guide/', label: 'Guide', position: 'left' },
+        { to: '/guide/', label: 'Start', position: 'left', activeBaseRegex: '^/guide/$' },
+        { to: '/guide/guide', label: 'Guide', position: 'left' },
+        { to: '/guide/ai', label: 'With an AI', position: 'left' },
         { to: '/guide/roadmap', label: 'Roadmap', position: 'left' },
         { to: '/blog', label: 'Blog', position: 'left' },
         { to: '/guide/httparena', label: 'HttpArena', position: 'left' },
@@ -56,7 +59,10 @@ export default {
         {
           title: 'Docs',
           items: [
-            { label: 'Guide', to: '/guide/' },
+            { label: 'Start', to: '/guide/' },
+            { label: 'Guide', to: '/guide/guide' },
+            { label: 'Running it', to: '/guide/deploy' },
+            { label: 'With an AI', to: '/guide/ai' },
             { label: 'Roadmap', to: '/guide/roadmap' },
             { label: 'HttpArena entry', to: '/guide/httparena' },
           ],
@@ -65,6 +71,7 @@ export default {
           title: 'More',
           items: [
             { label: 'Blog', to: '/blog' },
+            { label: 'llms.txt', href: 'https://akhal.dev/llms.txt' },
             { label: 'GitHub', href: 'https://github.com/atomsprout/akhal' },
             { label: 'Blood', href: 'https://github.com/anomalyco/blood' },
           ],

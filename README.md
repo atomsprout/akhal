@@ -122,7 +122,25 @@ another, and platforms other than Linux. The [roadmap](docs/ROADMAP.md) says wha
 
 ## Speed
 
-Median of 3 rounds of 2 seconds, one CPU for the server, three for wrk, 256 connections, on a
+On the 64 cores of [HttpArena](https://www.http-arena.com), against its published results, engines left
+out (2026-12-30):
+
+| Test | Akhal | Place |
+|---|---:|---:|
+| baseline | 4,298,861 requests/s | 1 of 172 |
+| async | 3,003,821 requests/s | 1 of 164 |
+| json, any shape | 502,119 requests/s | 2 of 38 |
+| connections-1m | 27.5 µs of CPU per request | 4 of 71 |
+| 8gbit | 45.9 µs of CPU per request | 17 of 160 |
+| baseline over HTTP/2, 256 connections | 12,880,179 requests/s | 12 of 73 |
+| static files over HTTP/2, 1,024 connections | 45,601 requests/s | 64 of 71 |
+
+The run was made for [the pull request](https://github.com/http-arena/HttpArena/pull/2230) that proposes
+the entry, which is not merged, so the leaderboard does not show it. The entry has changed since: static
+files were the worst of it and are answered another way now, and `json` reads its documents with Blood's
+standard library instead of `akhal.Document`, which was faster. Neither has been measured there again.
+
+The rest of this section is from our own machines. Median of 3 rounds of 2 seconds, one CPU for the server, three for wrk, 256 connections, on a
 4-CPU cloud VM (2026-12-29):
 
 | requests/s | Akhal, io_uring | Akhal, epoll | ntex 4.13 | Gin 1.13 |
@@ -132,7 +150,7 @@ Median of 3 rounds of 2 seconds, one CPU for the server, three for wrk, 256 conn
 | JSON, 20 items | 123,086 | 97,623 | 97,467 | 25,397 |
 
 Rounds differ by 10% and sometimes 30% on this machine, so small differences mean nothing. With a new connection for every request io_uring is no faster than epoll.
-The numbers do not compare with those of HttpArena, which uses 64 cores.
+The numbers do not compare with those of HttpArena.
 
 Server CPU time per request for other work, median of 5 rounds of 1 second, on io_uring:
 
