@@ -86,6 +86,11 @@ priv struct Conn {
     /// Response bytes the socket did not take, from `sent` on.
     tx: std.bytes.Bytes,
     sent: u64 = 0,
+    /// A WebSocket message this connection has begun and not finished: the kind of its first
+    /// frame, and its bytes in `Worker.msgs` at this index less one.
+    msg_op: u8 = 0,
+    msg_joined: bool = false,
+    msg: u32 = 0,
     /// Its place in `Worker.parked` plus one while a request waits, and whether the wait is over but
     /// earlier responses are not sent yet.
     parked: u32 = 0,
@@ -140,6 +145,9 @@ priv struct Worker<S> {
     /// The HTTP/2 state of the connections that have any; `Conn.h2` names one, from 1.
     h2s: Vec<H2>,
     h2_free: Vec<u32>,
+    /// The bytes of the messages connections have begun, one per connection that has one.
+    msgs: Vec<std.bytes.Bytes>,
+    msg_free: Vec<u32>,
 }
 
 priv fn Worker.drop_conn<S>(mut w: Worker<S>, id: u64, clean: bool) needs { Native } {
@@ -148,6 +156,7 @@ priv fn Worker.drop_conn<S>(mut w: Worker<S>, id: u64, clean: bool) needs { Nati
     if w.conns[id].on_ring { ring_drop(mut w, id); return }
     unpark(mut w, id)
     free_h2(mut w, id)
+    free_msg(mut w, id)
     if w.conns[id].ssl != 0 { Native.tls_close(w.conns[id].ssl, clean) }
     let queued: bool = w.conns[id].queued
     w.conns[id] = new_conn(-1, 0, 0)
@@ -164,6 +173,23 @@ priv fn take_h2<S>(mut w: Worker<S>) -> u32 {
 }
 
 /// Gives back the HTTP/2 state of a connection that is closing, with its buffers emptied.
+/// A buffer for a message a connection has begun, by its index plus one.
+priv fn take_msg<S>(mut w: Worker<S>) -> u32 {
+    let slot: u32 = (try w.msg_free.pop()).ok() ?? w.msgs.len().to_u32()
+    if slot.to_u64() == w.msgs.len() { w.msgs.push(std.bytes.Bytes.new()) }
+    slot + 1
+}
+
+priv fn free_msg<S>(mut w: Worker<S>, id: u64) {
+    let slot: u32 = w.conns[id].msg
+    if slot == 0 { return }
+    w.conns[id].msg = 0
+    w.conns[id].msg_joined = false
+    w.conns[id].msg_op = 0
+    w.msgs[(slot - 1).to_u64()].clear()
+    w.msg_free.push(slot - 1)
+}
+
 priv fn free_h2<S>(mut w: Worker<S>, id: u64) {
     if w.conns[id].h2 == 0 { return }
     let slot: u64 = (w.conns[id].h2 - 1).to_u64()
@@ -239,11 +265,22 @@ priv fn Worker.flush<S>(mut w: Worker<S>, id: u64) -> bool needs { Native } {
 priv fn digest<S>(mut w: Worker<S>, id: u64, have: u64, own: bool) needs { Native } {
     w.c.ws = w.conns[id].ws
     w.c.ws_route = w.conns[id].ws_route
+    // A message of several frames belongs to its connection, not to the worker.
+    w.c.msg_op = w.conns[id].msg_op
+    w.c.msg_joined = w.conns[id].msg_joined
+    if w.conns[id].msg != 0 { std.mem.swap(mut w.c.msg, mut w.msgs[(w.conns[id].msg - 1).to_u64()]) }
     w.c.h2_on = w.conns[id].h2 != 0
     if w.c.h2_on { std.mem.swap(mut w.c.h2, mut w.h2s[(w.conns[id].h2 - 1).to_u64()]) }
     let fed: Fed = feed(mut w.c, have, w.max_body)
     w.conns[id].ws = w.c.ws
     w.conns[id].ws_route = w.c.ws_route
+    w.conns[id].msg_op = w.c.msg_op
+    w.conns[id].msg_joined = w.c.msg_joined
+    if w.c.msg_joined && w.conns[id].msg == 0 { w.conns[id].msg = take_msg(mut w) }
+    if w.conns[id].msg != 0 {
+        std.mem.swap(mut w.c.msg, mut w.msgs[(w.conns[id].msg - 1).to_u64()])
+        if !w.c.msg_joined { free_msg(mut w, id) }
+    }
     if w.c.h2_on && w.conns[id].h2 == 0 { w.conns[id].h2 = take_h2(mut w) }
     if w.conns[id].h2 != 0 { std.mem.swap(mut w.c.h2, mut w.h2s[(w.conns[id].h2 - 1).to_u64()]) }
     w.conns[id].paused = fed.after is .Paused
@@ -381,7 +418,7 @@ priv fn work<S>(move c: Ctx<S>, move on: Vec<Door>, o: Options) needs { Native }
     let w: Worker<S> = Worker {
         c, ep, on, conns: [], free: [], again: [],
         parked: [], parked_free: [], timers: [], us: Native.now_us(), now: Native.now_us() / 1000, second: 0, max_body: o.max_body,
-        accepting: true, ring, spare: [], h2s: [], h2_free: [],
+        accepting: true, ring, spare: [], h2s: [], h2_free: [], msgs: [], msg_free: [],
     }
     w.c.rx = std.bytes.Bytes.zeroed(RECV_BYTES)
     // io_uring wants blocking listeners, and a respawned worker may differ from the last one.

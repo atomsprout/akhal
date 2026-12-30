@@ -33,6 +33,13 @@ priv fn feed<S>(mut c: Ctx<S>, have: u64, max_body: u64) -> Fed needs { Native }
     } else if same(c.rx.view_range(0, preface.len), H2_PREFACE) {
         c.h2_on = true
         return feed_h2(mut c, have, max_body)
+    } else if same(c.rx.view_range(0, 4), H2_PREFACE[0..4]) {
+        // It began as HTTP/2's preface and is not it: the client is speaking a protocol neither
+        // side has, and the answer belongs to HTTP/2, not to HTTP/1.1.
+        c.h2_on = true
+        c.h2.greeted = true
+        h2_goaway(mut c.out, 0, PROTOCOL_ERROR)
+        return Fed { used: have, after: .Close }
     }
     let at: u64 = 0
     while at < have {

@@ -85,6 +85,9 @@ priv struct H2 {
     block_bad: u32 = 0,
     /// The highest stream the client has opened.
     last: u32 = 0,
+    /// The streams that were opened and have closed, newest last. A stream below `last` that is
+    /// not here was never opened, which is a different error from one that is.
+    closed: Vec<u32>,
     /// Our own SETTINGS are out.
     greeted: bool = false,
     /// Scratch, so a request allocates nothing once these have grown.
@@ -95,7 +98,7 @@ priv struct H2 {
 
 priv fn h2_new() -> H2 {
     H2 {
-        fields: field_table(), streams: [], block: std.bytes.Bytes.new(),
+        fields: field_table(), streams: [], closed: [], block: std.bytes.Bytes.new(),
         name: std.bytes.Bytes.new(), value: std.bytes.Bytes.new(), req: std.bytes.Bytes.new(),
     }
 }
@@ -169,7 +172,20 @@ priv fn h2_stream_of(h: H2, id: u32) -> u64 {
     MAX_STREAMS
 }
 
+/// The most streams whose closing is remembered. Past that the oldest is forgotten, and a client
+/// that reaches so far back is answered as if the stream had never been opened.
+priv const KEPT_CLOSED: u64 = 64
+
+priv fn h2_closed(h: H2, id: u32) -> bool {
+    for i in 0..h.closed.len() { if h.closed[i] == id { return true } }
+    false
+}
+
 priv fn h2_drop_stream(mut h: H2, id: u32) {
+    if !h2_closed(h, id) {
+        if h.closed.len() >= KEPT_CLOSED { let _ = try { h.closed.remove(0)? } }
+        h.closed.push(id)
+    }
     for i in 0..h.streams.len() {
         if h.streams[i].id == id { let _ = try { h.streams.swap_remove(i)? }; return }
     }
@@ -258,9 +274,10 @@ priv fn h2_block(mut h: H2, slot: u64, trailing: bool) fails { Hpacked } {
         fields.push_bytes(value)
         fields.push_str("\r\n")
     }
+    if malformed { fail .Malformed }
     // Fields that follow a body add nothing to the request, and are read for the table's sake.
     if trailing { return }
-    if malformed || method.is_empty() || path.is_empty() || scheme.is_empty() { fail .Malformed }
+    if method.is_empty() || path.is_empty() || scheme.is_empty() { fail .Malformed }
     let head: std.bytes.Bytes = std.bytes.Bytes.new()
     head.push_bytes(method.view_range(0, method.len()))
     head.push_byte(' ')
@@ -473,6 +490,8 @@ priv fn h2_headers<S>(mut c: Ctx<S>, max_body: u64) -> bool needs { Native } {
     // trailers, and the request they end is the one that was read.
     let trailing: bool = !c.h2.streams[slot].head.is_empty()
     let bad: u32 = c.h2.block_bad
+    // Fields that follow a body end the stream; a second block that does not is no request.
+    if trailing && !c.h2.block_ends && bad == 0 { bad = PROTOCOL_ERROR }
     let whole: bool = try {
         h2_block(mut c.h2, slot, trailing)?
         true
@@ -626,6 +645,12 @@ priv fn feed_h2<S>(mut c: Ctx<S>, have: u64, max_body: u64) -> Fed needs { Nativ
                     c.h2.last = id
                 } else {
                     let open: u64 = h2_stream_of(c.h2, id)
+                    if open >= MAX_STREAMS && !h2_closed(c.h2, id) {
+                        // The client opened a higher stream first, so this one is still idle and
+                        // a request on it does not follow the order streams are opened in.
+                        h2_goaway(mut c.out, c.h2.last, PROTOCOL_ERROR)
+                        return Fed { used: have, after: .Close }
+                    }
                     // A stream that is closed, or that the client has finished sending on, takes
                     // no fields: the block is read for the table's sake and the stream refused.
                     if open >= MAX_STREAMS || c.h2.streams[open].ended { c.h2.block_bad = STREAM_CLOSED }
