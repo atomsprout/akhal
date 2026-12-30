@@ -2,6 +2,8 @@
 // I/O functions return a byte count, 0 for end of stream, -1 for "try again", -2 for a dead peer.
 #define _GNU_SOURCE
 #include <fcntl.h>
+#include <sys/ioctl.h>
+#include <linux/sockios.h>
 #include <sys/stat.h>
 #include <errno.h>
 #include <netinet/in.h>
@@ -368,4 +370,27 @@ int64_t akhal_file_read(const char *path, uint8_t *buf, size_t cap) {
     }
     close(fd);
     return (int64_t)at;
+}
+
+// This worker's own resident memory, or 0 where it cannot be read. The cgroup's number is not
+// asked for: on a shared machine it counts what other programs are using.
+int64_t akhal_mem_used(void) {
+    char buf[64];
+    int fd = open("/proc/self/statm", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return 0;
+    ssize_t n = read(fd, buf, sizeof buf - 1);
+    close(fd);
+    if (n <= 0) return 0;
+    buf[n] = 0;
+    char *rest = NULL;
+    strtoll(buf, &rest, 10);
+    if (!rest) return 0;
+    return (int64_t)strtoll(rest, NULL, 10) * (int64_t)sysconf(_SC_PAGESIZE);
+}
+
+// The bytes the kernel still holds to send on `fd`: what a client has been given and has not read.
+int64_t akhal_outq(int fd) {
+    int n = 0;
+    if (ioctl(fd, TIOCOUTQ, &n) != 0) return 0;
+    return (int64_t)n;
 }

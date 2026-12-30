@@ -4,8 +4,19 @@
 
 The fastest web framework that is still pleasant to write in: Express-style routes, middleware and
 context, with first place on [HttpArena](https://www.http-arena.com) as the measure. The project has
-no HttpArena result yet. Its validation passes on Akhal when run locally: 123 checks, none failed,
-over the nineteen profiles the entry takes.
+no HttpArena result yet. Its validation passes on Akhal when run locally: 162 checks, none failed,
+over the twenty profiles the entry takes, the TLS section's certificate rotation included.
+
+The protocol suites, run locally through HttpArena's own `spec.sh`:
+
+| Suite | Result |
+|---|---|
+| Http11Probe | 170 of 170 |
+| h2spec 2.6.0 | 144 of 145 |
+| autobahn-testsuite 25.10.1 | 244 of 244 |
+
+The one h2spec check Akhal does not pass is an invalid HTTP/2 preface, which Akhal answers with an
+HTTP/1.1 status because the port it arrives on serves HTTP/1.1 as well.
 
 Against entries of HttpArena on a 4-CPU VM, one CPU for the server: server CPU time per request in
 µs, median of 3 to 7 runs of 2 seconds (2026-12-29). A dash is a test the entry does not take. Runs

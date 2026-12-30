@@ -176,6 +176,7 @@ pub fn main() -> u8 {
                     akhal.Listen { port: 8443, tls: true, h2: true },
                 ]
             },
+            max_held: std.num.parse_u64(std.sys.Env.var("MAX_HELD") ?? "") ?? akhal.MAX_HELD,
             cert: std.sys.Env.var("TLS_CERT") ?? "/certs/server.crt",
             key: std.sys.Env.var("TLS_KEY") ?? "/certs/server.key",
         }

@@ -31,16 +31,15 @@ pub struct Options {
     /// How long a connection may sit without a request, and how long one request may take to arrive.
     pub idle_ms: u64 = 75_000,
     pub request_ms: u64 = 30_000,
-    /// The bytes one worker may hold for its clients at once: requests still arriving, WebSocket
-    /// messages still being sent, answers a client is not reading. Past it the connections holding
-    /// more than their share are closed, because a client that asks a server to hold bytes for it
-    /// and never takes them is not making a request.
+    /// The memory this server may use before it begins closing the connections holding the most:
+    /// what its cgroup is charged for, kernel socket buffers included. A client that asks a server
+    /// to hold bytes for it and never takes them is not making a request.
     pub max_held: u64 = MAX_HELD,
 }
 
-/// The bytes one worker holds for its clients before it begins closing the connections that hold
-/// the most: a quarter of a gigabyte.
-pub const MAX_HELD: u64 = 268_435_456
+/// What one worker may be holding -- its own memory, and the bytes the kernel keeps for the
+/// clients that are not reading them -- before it begins closing the connections holding the most.
+pub const MAX_HELD: u64 = 402_653_184
 
 /// A port beside `Options.port`. `tls` seals it, and `h2` offers HTTP/2 in the handshake of a
 /// sealed one, beside HTTP/1.1; the client picks.
@@ -154,6 +153,8 @@ priv struct Worker<S> {
     /// The HTTP/2 state of the connections that have any; `Conn.h2` names one, from 1.
     h2s: Vec<H2>,
     h2_free: Vec<u32>,
+    /// Where the last pass over the connections' queues stopped.
+    probe: u64 = 0,
     /// The bytes of the messages connections have begun, one per connection that has one.
     msgs: Vec<std.bytes.Bytes>,
     msg_free: Vec<u32>,
@@ -365,38 +366,62 @@ priv fn Worker.sweep<S>(mut w: Worker<S>, idle_ms: i64, request_ms: i64) needs {
     }
 }
 
-/// What the worker is holding for one connection: the request that has not finished arriving, the
-/// WebSocket message that has not finished, the answers of its streams, and what the socket has
-/// not taken.
-priv fn Worker.held_by<S>(w: Worker<S>, id: u64) -> u64 {
-    let bytes: u64 = w.conns[id].have + w.conns[id].held.len() + w.conns[id].later.len()
-    let tx: u64 = w.conns[id].tx.len()
-    let sent: u64 = w.conns[id].sent
-    let out: u64 = if tx > sent { tx - sent } else { 0 }
+/// What is held for one connection: the request that has not finished arriving, the WebSocket
+/// message that has not finished, the answers of its streams, what the socket has not taken, and
+/// what the kernel is still holding to send it. The last is the one that matters under a client
+/// that asks for a large answer and does not read it: those bytes are the server's to answer for,
+/// wherever they sit.
+priv fn Worker.held_by<S>(w: Worker<S>, id: u64) -> u64 needs { Native } {
+    let bytes: u64 = w.conns[id].held.cap() + w.conns[id].later.cap() + w.conns[id].tx.cap()
     let msg: u32 = w.conns[id].msg
-    let joined: u64 = if msg != 0 { w.msgs[(msg - 1).to_u64()].len() } else { 0 }
+    let joined: u64 = if msg != 0 { w.msgs[(msg - 1).to_u64()].cap() } else { 0 }
     let h2: u32 = w.conns[id].h2
     let answers: u64 = if h2 != 0 { h2_held(w.h2s[(h2 - 1).to_u64()]) } else { 0 }
-    bytes + out + joined + answers
+    bytes + joined + answers + Native.outq(w.conns[id].fd).to_u64()
 }
 
-/// Closes the connections holding more than their share of `budget`, once the worker is over it.
-/// One pass a second is enough: a connection that keeps asking is closed on the next one.
+/// The bytes one connection may be holding before it is closed to make room. A connection reading
+/// what it asked for keeps almost nothing: the kernel hands the bytes on as they are taken.
+priv const HOG_BYTES: u64 = 64 * 1024
+
+/// Connections asked each second what the kernel is still holding for them. The answer costs a
+/// system call, so a worker asks a few and takes them for the rest.
+priv const PROBE_COUNT: u64 = 256
+
+/// Follows what the worker is holding, over its own memory and a sample of its connections'
+/// queues, and closes the connections holding the most once that passes `budget`.
 priv fn Worker.shed<S>(mut w: Worker<S>, budget: u64) needs { Native } {
-    let total: u64 = 0
-    let holders: u64 = 0
-    for id in 0..w.conns.len() {
+    let own: u64 = std.num.max(Native.mem_used(), 0).to_u64()
+    // The sample: the connections after the one the last pass stopped at.
+    let live: u64 = 0
+    let seen: u64 = 0
+    let queued: u64 = 0
+    let at: u64 = w.probe
+    for _ in 0..w.conns.len() {
+        if at >= w.conns.len() { at = 0 }
+        let id: u64 = at
+        at += 1
         if w.conns[id].fd < 0 { continue }
-        let held: u64 = w.held_by(id)
-        if held == 0 { continue }
-        total += held
-        holders += 1
+        live += 1
+        if seen < PROBE_COUNT {
+            seen += 1
+            queued += w.held_by(id)
+        }
     }
-    if total <= budget || holders == 0 { return }
-    let share: u64 = std.num.max(total / holders, 16 * 1024)
+    w.probe = at
+    if seen == 0 { return }
+    let held: u64 = own + queued * live / seen
+    if held <= budget { return }
+    // Half the room is made back, so the pass is not repeated every second under a steady load.
+    let free: u64 = held - budget / 2
+    let freed: u64 = 0
     for id in 0..w.conns.len() {
+        if freed >= free { return }
         if w.conns[id].fd < 0 || w.conns[id].parked != 0 { continue }
-        if w.held_by(id) > share { w.drop_conn(id, false) }
+        let bytes: u64 = w.held_by(id)
+        if bytes < HOG_BYTES { continue }
+        w.drop_conn(id, false)
+        freed += bytes
     }
 }
 
