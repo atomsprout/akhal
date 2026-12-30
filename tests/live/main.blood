@@ -46,6 +46,7 @@ pub fn main() -> u8 {
             port: env("PORT"), tls_port: env("TLS_PORT"), workers: 1, request_ms: 2_000, idle_ms: 4_000,
             engine: if std.sys.Env.var("ENGINE") == .Some("epoll") { .Epoll } else { .Auto },
             cert: std.sys.Env.var("CERT") ?? "", key: std.sys.Env.var("KEY") ?? "",
+            listen: if env("H2_PORT") == 0 { [] } else { [akhal.Listen { port: env("H2_PORT"), tls: true, h2: true }] },
         }
         try { akhal.serve(State { served: 0 }, r, o)?; 0 } catch { e => { std.sys.Stdio.eprintln("live: $e"); 1 } }
     }

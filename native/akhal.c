@@ -160,24 +160,37 @@ void akhal_exit(int32_t code) { _exit(code); }
 
 // ---- TLS
 
-static int pick_http11(SSL *ssl, const unsigned char **out, unsigned char *outlen,
-                       const unsigned char *in, unsigned int inlen, void *arg) {
-    static const unsigned char ours[] = "\x08http/1.1";
-    (void)ssl; (void)arg;
-    if (SSL_select_next_proto((unsigned char **)out, outlen, ours, sizeof ours - 1, in, inlen) != OPENSSL_NPN_NEGOTIATED)
-        return SSL_TLSEXT_ERR_ALERT_FATAL;
-    return SSL_TLSEXT_ERR_OK;
+// The client's list is "len byte, bytes" over and over. We answer with the first of ours it
+// offers, and with nothing at all when it offers none of them.
+static int pick_alpn(SSL *ssl, const unsigned char **out, unsigned char *outlen,
+                     const unsigned char *in, unsigned int inlen, void *arg) {
+    static const char *const with_h2[] = {"h2", "http/1.1", NULL};
+    static const char *const h1_only[] = {"http/1.1", NULL};
+    const char *const *ours = arg ? with_h2 : h1_only;
+    (void)ssl;
+    for (size_t k = 0; ours[k]; k++) {
+        size_t n = strlen(ours[k]);
+        for (unsigned int i = 0; i < inlen; i += 1u + in[i]) {
+            if (i + 1u + in[i] > inlen) break;
+            if (in[i] == n && memcmp(in + i + 1, ours[k], n) == 0) {
+                *out = in + i + 1;
+                *outlen = in[i];
+                return SSL_TLSEXT_ERR_OK;
+            }
+        }
+    }
+    return SSL_TLSEXT_ERR_ALERT_FATAL;
 }
 
 // 0 when the certificate or the key cannot be used.
-uint64_t akhal_tls_new(const char *cert, const char *key) {
+uint64_t akhal_tls_new(const char *cert, const char *key, int32_t with_h2) {
     SSL_CTX *ctx = SSL_CTX_new(TLS_server_method());
     if (!ctx) return 0;
     SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION);
     SSL_CTX_set_options(ctx, SSL_OP_NO_RENEGOTIATION | SSL_OP_NO_COMPRESSION);
     SSL_CTX_set_mode(ctx, SSL_MODE_ENABLE_PARTIAL_WRITE | SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER | SSL_MODE_RELEASE_BUFFERS);
     SSL_CTX_set_read_ahead(ctx, 1);  // one read for a whole record, not one for its header first
-    SSL_CTX_set_alpn_select_cb(ctx, pick_http11, NULL);
+    SSL_CTX_set_alpn_select_cb(ctx, pick_alpn, with_h2 ? (void *)ctx : NULL);
     if (SSL_CTX_use_certificate_chain_file(ctx, cert) != 1 ||
         SSL_CTX_use_PrivateKey_file(ctx, key, SSL_FILETYPE_PEM) != 1 ||
         SSL_CTX_check_private_key(ctx) != 1) {

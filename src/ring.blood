@@ -233,17 +233,15 @@ priv fn ring_sent<S>(mut w: Worker<S>, id: u64, res: i64) needs { Native } {
 }
 
 priv fn ring_loop<S>(mut w: Worker<S>, o: Options) needs { Native } {
-    let listeners: [i32; 2] = [w.on.clear, w.on.sealed]
-    let open: [bool; 2] = [false, w.on.tls == 0]
+    let open: Vec<bool> = Vec.filled(w.on.len(), false)
     let events: Vec<u64> = Vec.filled(1024, 0)
     let before: i64 = -1
     while !Native.stopping() {
         if w.second != before {
             // At the start, and a second after running out of descriptors.
             before = w.second
-            for i in 0u32..2 {
-                let k: u64 = i.to_u64()
-                if !open[k] { open[k] = true; Native.ring_accept(w.ring, listeners[k], i) }
+            for k in 0..w.on.len() {
+                if !open[k] { open[k] = true; Native.ring_accept(w.ring, w.on[k].fd, k.to_u32()) }
             }
         }
         let n: i32 = Native.ring_wait(w.ring, mut events, nap(w))
@@ -259,8 +257,8 @@ priv fn ring_loop<S>(mut w: Worker<S>, o: Options) needs { Native } {
             if kind == RING_RECV { ring_received(mut w, id, res, flags) }
             else if kind == RING_SEND { ring_sent(mut w, id, res) }
             else if kind == RING_ACCEPT {
-                if res >= 0 { ring_accepted(mut w, res.to_i32(), if id == 1 { w.on.tls } else { 0 }) }
-                if flags & RING_MORE == 0 { open[id] = false }
+                if res >= 0 && id < w.on.len() { ring_accepted(mut w, res.to_i32(), w.on[id].tls) }
+                if flags & RING_MORE == 0 && id < w.on.len() { open[id] = false }
             }
         }
     }

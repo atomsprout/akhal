@@ -38,7 +38,7 @@ pub extern service Native {
     priv fn terminate(pid: i32) = "akhal_terminate"
     priv fn sleep_ms(ms: u32) = "akhal_sleep_ms"
     priv fn exit(code: i32) = "akhal_exit"
-    priv fn tls_new(cert: std.ffi.CStr, key: std.ffi.CStr) -> u64 = "akhal_tls_new"
+    priv fn tls_new(cert: std.ffi.CStr, key: std.ffi.CStr, with_h2: i32) -> u64 = "akhal_tls_new"
     priv fn tls_open(ctx: u64, fd: i32) -> u64 = "akhal_tls_open"
     priv fn tls_read(ssl: u64, mut buf: [u8]) -> i64 = "akhal_tls_read"
     priv fn tls_write(ssl: u64, buf: [u8]) -> i64 = "akhal_tls_write"

@@ -7,6 +7,7 @@ import base64, hashlib, io, os, resource, shutil, select, signal, socket, ssl, s
 BIN = os.path.abspath(sys.argv.pop(1))
 PORT = int(os.environ.get("PORT", 18190))
 TLS_PORT = PORT + 1
+H2_PORT = PORT + 2
 ENGINE = os.environ.get("ENGINE", "io_uring")
 
 
@@ -16,7 +17,7 @@ def setUpModule():
     cert, key = tmp.name + "/c.pem", tmp.name + "/k.pem"
     subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes",
                     "-subj", "/CN=localhost", "-days", "2", "-out", cert, "-keyout", key], check=True, capture_output=True)
-    proc = subprocess.Popen([BIN], env={**os.environ, "PORT": str(PORT), "TLS_PORT": str(TLS_PORT), "CERT": cert, "KEY": key})
+    proc = subprocess.Popen([BIN], env={**os.environ, "PORT": str(PORT), "TLS_PORT": str(TLS_PORT), "H2_PORT": str(H2_PORT), "CERT": cert, "KEY": key})
     for _ in range(50):
         try:
             return socket.create_connection(("127.0.0.1", PORT)).close()
@@ -291,6 +292,22 @@ class Http2(unittest.TestCase):
                               self.url("/sum?a=1&b=2")], capture_output=True, timeout=30)
         self.assertEqual(out.stdout, b"1.1")
 
+    def test_tls_picks_http2_only_where_it_is_offered(self):
+        def alpn(port, offer):
+            ctx = ssl._create_unverified_context()
+            ctx.set_alpn_protocols(offer)
+            with ctx.wrap_socket(socket.create_connection(("127.0.0.1", port))) as s:
+                return s.selected_alpn_protocol()
+        self.assertEqual(alpn(H2_PORT, ["h2", "http/1.1"]), "h2")
+        self.assertEqual(alpn(H2_PORT, ["http/1.1"]), "http/1.1")
+        # The HTTP/1.1 port never names h2, whatever the client offers.
+        self.assertEqual(alpn(TLS_PORT, ["h2", "http/1.1"]), "http/1.1")
+
+    def test_http2_over_tls(self):
+        out = subprocess.run(["curl", "-sk", "--http2", "-o", "/dev/null", "-w", "%{http_version} %{http_code}",
+                              f"https://127.0.0.1:{H2_PORT}/sum?a=13&b=42"], capture_output=True, timeout=30)
+        self.assertEqual(out.stdout, b"2 200")
+
     def test_a_route_that_is_not_there(self):
         code, out = curl("-o", "/dev/null", "-w", "%{http_code}", self.url("/nowhere"))
         self.assertEqual((code, out), (0, b"404"))
@@ -373,7 +390,7 @@ class Tls(Plain):
 
 class Scarce(unittest.TestCase):
     def test_service_returns_after_running_out_of_descriptors(self):
-        port = PORT + 2
+        port = PORT + 3
         few = subprocess.Popen([BIN], env={**os.environ, "PORT": str(port), "TLS_PORT": "0"},
                                preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_NOFILE, (40, 40)))
         self.addCleanup(few.wait)

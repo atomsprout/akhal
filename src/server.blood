@@ -22,12 +22,23 @@ pub struct Options {
     pub tls_port: u16 = 0,
     pub cert: str = "",
     pub key: str = "",
+    /// Ports to answer on beside `port` and `tls_port`. Cleartext HTTP/2 needs no setting: a
+    /// connection that opens with its preface is served as HTTP/2 whichever port took it.
+    pub listen: Vec<Listen> = [],
     pub engine: Engine = .Auto,
     pub max_body: u64 = MAX_BODY,
     pub backlog: i32 = 4096,
     /// How long a connection may sit without a request, and how long one request may take to arrive.
     pub idle_ms: u64 = 75_000,
     pub request_ms: u64 = 30_000,
+}
+
+/// A port beside `Options.port`. `tls` seals it, and `h2` offers HTTP/2 in the handshake of a
+/// sealed one, beside HTTP/1.1; the client picks.
+pub struct Listen {
+    pub port: u16,
+    pub tls: bool = false,
+    pub h2: bool = false,
 }
 
 @derive(Show)
@@ -45,9 +56,9 @@ pub enum ServeError {
 priv const RECV_BYTES: u64 = 64 * 1024
 /// A buffer one large request grew past this is given back.
 priv const KEEP_BYTES: u64 = 1024 * 1024
-priv const CLEAR: u32 = 0
-priv const SEALED: u32 = 1
-priv const FIRST_CONN: u32 = 2
+/// Listeners take the first tokens, connections the rest.
+priv const MAX_DOORS: u32 = 8
+priv const FIRST_CONN: u32 = MAX_DOORS
 /// Reads one connection gets before the others have their turn.
 priv const TURNS: u64 = 16
 priv const EPOLL_BATCH: u64 = 512
@@ -95,12 +106,13 @@ priv fn new_conn(fd: i32, ssl: u64, now: i64) -> Conn {
 }
 
 @derive(Copy)
-priv struct Listeners { clear: i32, sealed: i32, tls: u64 }
+/// One port the worker takes connections on, and the TLS of it, or 0 in the clear.
+priv struct Door { fd: i32, tls: u64 }
 
 priv struct Worker<S> {
     c: Ctx<S>,
     ep: i32,
-    on: Listeners,
+    on: Vec<Door>,
     conns: Vec<Conn>,
     free: Vec<u32>,
     /// Connections that used up their turns with input left.
@@ -320,8 +332,7 @@ priv fn tick<S>(mut w: Worker<S>, o: Options) needs { Native } {
 
 /// Starts taking connections.
 priv fn Worker.epoll_listen<S>(mut w: Worker<S>) needs { Native } {
-    let _ = Native.epoll_add(w.ep, w.on.clear, CLEAR, false)
-    if w.on.tls != 0 { let _ = Native.epoll_add(w.ep, w.on.sealed, SEALED, false) }
+    for i in 0..w.on.len() { let _ = Native.epoll_add(w.ep, w.on[i].fd, i.to_u32(), false) }
 }
 
 /// Waits for epoll and handles what it reports. The number of events, negative when epoll fails.
@@ -338,12 +349,12 @@ priv fn poll_epoll<S>(mut w: Worker<S>, timeout_us: i64, o: Options, mut events:
             if events[i] & HUNG_UP != 0 { w.conns[id].hup = true }
             w.ready(id)
         } else {
-            let ok: bool = if token == CLEAR { w.accept_all(w.on.clear, 0) } else { w.accept_all(w.on.sealed, w.on.tls) }
-            if !ok && w.accepting {
+            let door: u64 = token.to_u64()
+            if door >= w.on.len() { continue }
+            if !w.accept_all(w.on[door].fd, w.on[door].tls) && w.accepting {
                 // Out of descriptors: leave the queue alone until the next second.
                 w.accepting = false
-                Native.epoll_del(w.ep, w.on.clear)
-                if w.on.tls != 0 { Native.epoll_del(w.ep, w.on.sealed) }
+                for i in 0..w.on.len() { Native.epoll_del(w.ep, w.on[i].fd) }
             }
         }
     }
@@ -359,7 +370,7 @@ priv fn poll_epoll<S>(mut w: Worker<S>, timeout_us: i64, o: Options, mut events:
 }
 
 /// One worker, until its process is told to stop.
-priv fn work<S>(move c: Ctx<S>, on: Listeners, o: Options) needs { Native } {
+priv fn work<S>(move c: Ctx<S>, move on: Vec<Door>, o: Options) needs { Native } {
     let ring: u64 = if o.engine == .Auto { Native.ring_new() } else { 0 }
     let ep: i32 = if ring == 0 { Native.epoll_new() } else { -1 }
     if ring == 0 && ep < 0 { return }
@@ -370,14 +381,26 @@ priv fn work<S>(move c: Ctx<S>, on: Listeners, o: Options) needs { Native } {
     }
     w.c.rx = std.bytes.Bytes.zeroed(RECV_BYTES)
     // io_uring wants blocking listeners, and a respawned worker may differ from the last one.
-    Native.set_nonblocking(on.clear, ring == 0)
-    if on.tls != 0 { Native.set_nonblocking(on.sealed, ring == 0) }
+    for i in 0..w.on.len() { Native.set_nonblocking(w.on[i].fd, ring == 0) }
     if ring != 0 { ring_loop(mut w, o); return }
     w.epoll_listen()
     let events: Vec<u32> = Vec.filled(EPOLL_BATCH, 0)
     while !Native.stopping() {
         if poll_epoll(mut w, nap(w), o, mut events) < 0 { return }
     }
+}
+
+/// The TLS of the sealed ports, with HTTP/2 offered in the handshake or without it.
+priv fn tls_context(o: Options, with_h2: bool) -> u64 needs { Native } fails { ServeError } {
+    let tls: u64 = 0
+    provide { std.mem.Arena } {
+        try {
+            tls = Native.tls_new(std.ffi.CStr.from_str(o.cert)?, std.ffi.CStr.from_str(o.key)?,
+                                 if with_h2 { 1 } else { 0 })
+        } catch { std.Malformed { .. } => fail .Certificate }
+    }
+    if tls == 0 { fail .Certificate }
+    tls
 }
 
 priv fn date_line(unix: i64) -> [u8; 37] { http.date_header(std.time.Timestamp { ns: unix * 1_000_000_000 }) }
@@ -398,31 +421,34 @@ priv fn listener(host: str, port: u16, backlog: i32) -> i32 needs { Native, std.
 pub fn serve<S>(move state: S, r: Routes<S>, o: Options = Options {}) needs { Native, std.sys.Net } fails { ServeError } {
     let c: Ctx<S> = try { build(move state, r)? } catch { e => fail .Route(e) }
     Native.supervise_begin()
+    // One TLS of each kind at most: what they differ in is whether HTTP/2 is offered.
     let tls: u64 = 0
-    if o.tls_port != 0 {
-        provide { std.mem.Arena } {
-            try {
-                tls = Native.tls_new(std.ffi.CStr.from_str(o.cert)?, std.ffi.CStr.from_str(o.key)?)
-            } catch { std.Malformed { .. } => fail .Certificate }
-        }
-        if tls == 0 { fail .Certificate }
-    }
+    let tls_h2: u64 = 0
+    let wants_h2: bool = false
+    for l in o.listen { if l.tls && l.h2 { wants_h2 = true } }
+    let plain: bool = o.tls_port != 0
+    for l in o.listen { if l.tls && !l.h2 { plain = true } }
+    if plain { tls = tls_context(o, false)? }
+    if wants_h2 { tls_h2 = tls_context(o, true)? }
     let count: u64 = if o.workers == 0 { Native.cpus().to_u64() } else { o.workers }
     // The supervisor keeps every listener open, so a connection that arrives while a worker is
     // being replaced waits for the new one.
-    let on: Vec<Listeners> = []
+    let on: Vec<Vec<Door>> = []
     for _i in 0..count {
-        on.push(Listeners {
-            clear: listener(o.host, o.port, o.backlog)?,
-            sealed: if tls != 0 { listener(o.host, o.tls_port, o.backlog)? } else { -1 },
-            tls,
-        })
+        let doors: Vec<Door> = [Door { fd: listener(o.host, o.port, o.backlog)?, tls: 0 }]
+        if o.tls_port != 0 { doors.push(Door { fd: listener(o.host, o.tls_port, o.backlog)?, tls }) }
+        for l in o.listen {
+            if doors.len() >= MAX_DOORS.to_u64() { fail .Address }
+            let sealed: u64 = if !l.tls { 0 } else if l.h2 { tls_h2 } else { tls }
+            doors.push(Door { fd: listener(o.host, l.port, o.backlog)?, tls: sealed })
+        }
+        on.push(move doors)
     }
     let pin: bool = count == Native.cpus().to_u64()
     let pids: Vec<i32> = Vec.filled(count, 0)
     for i in 0..count {
         let pid: i32 = Native.fork(if pin { i.to_i32() } else { -1 })
-        if pid == 0 { work(move c, on[i], o); Native.exit(0); return }
+        if pid == 0 { work(move c, std.mem.take(mut on[i]), o); Native.exit(0); return }
         if pid < 0 { fail .System }
         pids[i] = pid
     }
@@ -434,7 +460,7 @@ pub fn serve<S>(move state: S, r: Routes<S>, o: Options = Options {}) needs { Na
             // A worker that cannot start must not take the machine with it.
             Native.sleep_ms(100)
             let pid: i32 = Native.fork(if pin { i.to_i32() } else { -1 })
-            if pid == 0 { work(move c, on[i], o); Native.exit(0); return }
+            if pid == 0 { work(move c, on[i].clone(), o); Native.exit(0); return }
             pids[i] = pid
         }
     }

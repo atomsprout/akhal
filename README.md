@@ -130,6 +130,18 @@ serves the next request, so it takes about 40% less CPU per request than a `std.
 worker serves others meanwhile. Code after `c.next()` in middleware runs before the wait. Timers
 are the only thing to wait for so far: a call that blocks, blocks its whole worker.
 
+**HTTP/2.** A connection that opens with HTTP/2's preface is served as HTTP/2, on any port and
+with no setting to turn on: cleartext h2 ("prior knowledge") works where HTTP/1.1 does. Over TLS,
+a port offers HTTP/2 in the handshake when it is listed with `h2`:
+
+```blood
+o.listen = [akhal.Listen { port: 8443, tls: true, h2: true }, akhal.Listen { port: 8082 }]
+```
+
+Handlers do not change: a request is turned into the HTTP/1.1 head it stands for, so routes,
+parameters, middleware and `Ctx` behave the same whichever version carried it. Akhal keeps the
+streams, HPACK and the flow control windows to itself. `Routes.ws` is HTTP/1.1 only.
+
 **WebSocket.** `app.ws("/ws", handler)` answers the upgrade itself and then runs `handler` once
 per message:
 
