@@ -340,5 +340,47 @@ class Entry(unittest.TestCase):
         self.assertTrue(s.recv(4096).endswith(b"3"))
 
 
+class ParseRoute(unittest.TestCase):
+    """POST /parse, the route HttpArena's parser attacks need."""
+
+    def test_the_shapes_a_form_arrives_in_are_read(self):
+        for kind, body, want in [
+            ("application/x-www-form-urlencoded", b"a=1&b=hello+world&c=%2Fp%2F", b"form 3"),
+            ("application/json", b'{"a":1,"b":[1,2,3]}', b"json 2"),
+            ("multipart/form-data; boundary=X",
+             b"--X\r\nContent-Disposition: form-data; name=\"f\"\r\n\r\nx\r\n" * 3 + b"--X--\r\n",
+             b"multipart 3"),
+        ]:
+            code, _, body_out = ask("POST", "/parse", body, {"Content-Type": kind})
+            self.assertEqual(code, 200, kind)
+            self.assertTrue(body_out.startswith(want), (kind, body_out))
+
+    def test_a_body_that_costs_more_than_it_says_is_turned_away(self):
+        part = b"--X\r\nContent-Disposition: form-data; name=\"f\"\r\n\r\nx\r\n"
+        for kind, body in [
+            ("application/x-www-form-urlencoded", b"&".join(b"k%d=1" % i for i in range(100000))),
+            ("application/json", b"[" * 100000 + b"]" * 100000),
+            ("application/json", b'{"n":' + b"9" * 100000 + b"}"),
+            ("multipart/form-data; boundary=X", part * 50000 + b"--X--\r\n"),
+        ]:
+            code, _, _ = ask("POST", "/parse", body, {"Content-Type": kind})
+            self.assertEqual(code, 413, (kind, len(body)))
+
+    def test_a_compressed_body_is_inflated_and_a_bomb_is_not(self):
+        import gzip
+        import zlib
+        small = gzip.compress(b'{"a":1,"b":[1,2,3]}', 6)
+        code, _, out = ask("POST", "/parse", small,
+                           {"Content-Type": "application/json", "Content-Encoding": "gzip"})
+        self.assertEqual(code, 200)
+        self.assertTrue(out.startswith(b"json 2 19"), out)
+        for how, bomb in [("gzip", gzip.compress(b"\0" * (1 << 30), 6)),
+                          ("deflate", zlib.compress(b"\0" * (1 << 30), 6))]:
+            code, _, _ = ask("POST", "/parse", bomb,
+                             {"Content-Type": "application/octet-stream",
+                              "Content-Encoding": how})
+            self.assertEqual(code, 413, how)
+
+
 if __name__ == "__main__":
     unittest.main()
