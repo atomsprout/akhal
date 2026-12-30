@@ -230,7 +230,7 @@ test "a request that waits keeps its parameters, body and headers" {
 test "timers come out in order" {
     let heap: Vec<Timer> = []
     let x: i64 = 7
-    for i in 0u32..500 { x = (x * 7919 + 13) % 1009; timer_push(mut heap, Timer { at: x, slot: i }) }
+    for i in 0u32..500 { x = (x * 7919 + 13) % 1009; timer_push(mut heap, Timer { at: x, slot: i, serial: 1 }) }
     let last: i64 = -1
     for _i in 0..500 { let t: Timer = timer_pop(mut heap); assert t.at >= last; last = t.at }
     assert heap.is_empty()

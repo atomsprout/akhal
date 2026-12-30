@@ -138,6 +138,10 @@ priv fn reset<S>(mut c: Ctx<S>) {
     c.squeeze = false
     c.encoded = false
     c.unpacked = false
+    c.flow = .Whole
+    c.then = .None
+    if !c.kept.is_empty() { c.kept = "" }
+    if c.reply.status != 0 || !c.reply.error.is_empty() { c.reply = no_reply() }
 }
 
 /// The path and query of a target that may name a scheme and an authority first.
@@ -158,6 +162,7 @@ priv fn origin_form(target: [u8]) -> [u8] from { target } {
 priv fn answer<S>(mut c: Ctx<S>) needs { Native } {
     reset(mut c)
     c.close = !c.head.keep_alive
+    if !c.keyed { c.keyed = true; Native.random(mut c.key) }
     let from: u64 = c.head.target.off.to_u64()
     let none: u64 = c.table.starts.len() - 2
     let status: u16 = 0
@@ -199,22 +204,22 @@ priv fn answer<S>(mut c: Ctx<S>) needs { Native } {
     c.step = c.table.starts[c.route]
     c.stop = c.table.starts[c.route + 1]
     c.next()
-    if c.then is .None { write_response(mut c) }
+    settle_answer(mut c)
+}
+
+/// Writes what a handler has answered. One that waits has not, unless it is streaming.
+priv fn settle_answer<S>(mut c: Ctx<S>) needs { Native } {
+    if !(c.flow is .Whole) { write_part(mut c) }
+    else if c.then is .None {
+        if c.table.is_rpc[c.route] { grpc_frame(mut c) }
+        write_response(mut c)
+    }
 }
 
 priv fn write_response<S>(mut c: Ctx<S>) needs { Native } {
     if c.squeeze { squeeze_body(mut c) }
     if c.h2_stream != 0 { h2_answer(mut c, c.h2_stream); return }
-    let line: str = http.status_line(c.code)
-    if line.is_empty() || c.code < 200 {
-        // A status without a reason phrase is legal, one outside 200..=599 is a bug in the handler.
-        if c.code < 200 || c.code > 599 { c.code = 500; c.out_body.clear() }
-        c.out.push_str("HTTP/1.1 ")
-        c.out.push_u64(c.code.to_u64())
-        c.out.push_str(" \r\n")
-    } else {
-        c.out.push_str(line)
-    }
+    push_status(mut c)
     c.out.push_bytes(c.date)
     let bare: bool = c.code == 204 || c.code == 304
     if !bare {
@@ -234,17 +239,37 @@ priv fn write_response<S>(mut c: Ctx<S>) needs { Native } {
     if !bare && !(c.head.method is .Head) { c.out.push_bytes(c.out_body) }
 }
 
+priv fn push_status<S>(mut c: Ctx<S>) {
+    let line: str = http.status_line(c.code)
+    if line.is_empty() || c.code < 200 {
+        // A status without a reason phrase is legal, one outside 200..=599 is a bug in the handler.
+        if c.code < 200 || c.code > 599 { c.code = 500; c.out_body.clear() }
+        c.out.push_str("HTTP/1.1 ")
+        c.out.push_u64(c.code.to_u64())
+        c.out.push_str(" \r\n")
+    } else {
+        c.out.push_str(line)
+    }
+}
+
 /// Answers the raw requests in `wire` and returns the raw responses, without a socket and without
-/// spending the time `after` asks for. For tests.
+/// spending the time `after` asks for. What `fetch` and `task` ask for is answered with what
+/// `stub_reply` was given, in order. For tests.
 pub fn Ctx.exchange<S>(mut c: Ctx<S>, wire: str) -> str needs { Native } {
     c.rx.clear()
     c.rx.push_str(wire)
     c.out.clear()
+    if c.unix == 0 { c.unix = Native.unix_seconds() }
     loop {
         let fed: Fed = feed(mut c, c.rx.len(), MAX_BODY)
         if !(fed.after is .Parked) { break }
-        while c.then is .Some(then) { c.then = .None; c.out_body.clear(); then(mut c) }
-        write_response(mut c)
+        c.rx.consume(c.base)
+        while c.then is .Some(then) {
+            let asked: bool = !(c.ask is .Time)
+            let p: Parked = lift(mut c)
+            if asked { p.reply = stubbed(mut c) }
+            go_on(mut c, move p, then)
+        }
         if c.close { break }
         c.rx.consume(c.end)
     }

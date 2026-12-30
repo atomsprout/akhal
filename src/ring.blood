@@ -8,6 +8,7 @@ namespace akhal
 priv const RING_ACCEPT: u64 = 1
 priv const RING_RECV: u64 = 2
 priv const RING_SEND: u64 = 3
+priv const RING_SIDE: u64 = 4
 /// Completion flag: the multishot request goes on.
 priv const RING_MORE: u64 = 2
 priv const ENOBUFS: i64 = -105
@@ -75,7 +76,7 @@ priv fn ring_flush<S>(mut w: Worker<S>, id: u64) needs { Native } {
     if w.conns[id].ssl != 0 { ring_seal(mut w, id) }
     if w.c.out.is_empty() {
         if w.conns[id].parked != 0 { return }
-        if w.conns[id].closing || w.conns[id].hup { ring_drop(mut w, id) }
+        if w.conns[id].closing || (w.conns[id].hup && w.conns[id].streams == 0) { ring_drop(mut w, id) }
         else if !w.conns[id].receiving { ring_receive(mut w, id) }
         return
     }
@@ -229,8 +230,14 @@ priv fn ring_sent<S>(mut w: Worker<S>, id: u64, res: i64) needs { Native } {
     }
     if w.conns[id].closing { ring_drop(mut w, id) }
     else if w.conns[id].parked != 0 { if w.conns[id].due { wake(mut w, id) } }
+    else if w.conns[id].due_streams != 0 { resume_streams(mut w, id); ring_on(mut w, id) }
     else if w.conns[id].paused || w.conns[id].fresh { ring_held(mut w, id) }
     else { ring_flush(mut w, id) }
+}
+
+/// Sends what the streams wrote, or goes on with the input that waited when they wrote nothing.
+priv fn ring_on<S>(mut w: Worker<S>, id: u64) needs { Native } {
+    if w.c.out.is_empty() && (w.conns[id].paused || w.conns[id].fresh) { ring_held(mut w, id) } else { ring_flush(mut w, id) }
 }
 
 priv fn ring_loop<S>(mut w: Worker<S>, o: Options) needs { Native } {
@@ -257,6 +264,7 @@ priv fn ring_loop<S>(mut w: Worker<S>, o: Options) needs { Native } {
             let res: i64 = if low > 0x7fff_ffff { low - 0x1_0000_0000 } else { low }
             if kind == RING_RECV { ring_received(mut w, id, res, flags) }
             else if kind == RING_SEND { ring_sent(mut w, id, res) }
+            else if kind == RING_SIDE { run_side(mut w); Native.ring_watch(w.ring, Native.side_fd()) }
             else if kind == RING_ACCEPT {
                 if res >= 0 && id < w.on.len() { ring_accepted(mut w, res.to_i32(), w.on[id].tls) }
                 if flags & RING_MORE == 0 && id < w.on.len() { open[id] = false }

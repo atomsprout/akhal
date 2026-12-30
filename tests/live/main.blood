@@ -38,6 +38,82 @@ fn sum2(mut c: akhal.Ctx<State>) {
 
 fn echo_ws(mut c: akhal.Ctx<State>) { c.echo_message() }
 
+/// `GET /count/{n}?ms=5`: a stream of n lines, one every few milliseconds.
+fn count(mut c: akhal.Ctx<State>) {
+    c.set("X-Kind", "counted")
+    c.stream(200, "text/plain")
+    c.keep("0")
+    c.after(0, counted)
+}
+
+fn counted(mut c: akhal.Ctx<State>) {
+    let i: i64 = akhal.parse_i64(c.kept()) ?? 0
+    if i >= (c.param_i64("n") ?? 0) { return }
+    c.write("line $i\n")
+    c.keep("${i + 1}")
+    c.again((c.query_i64("ms") ?? 0).to_u64())
+}
+
+/// `GET /flood/{n}`: n pieces of 64 KiB as fast as the client takes them. `/flooded` says how many
+/// pieces have been written since the worker began.
+fn flood(mut c: akhal.Ctx<State>) {
+    c.stream(200, "application/octet-stream")
+    c.keep("0")
+    c.after(0, flow)
+}
+
+fn flow(mut c: akhal.Ctx<State>) {
+    let i: i64 = akhal.parse_i64(c.kept()) ?? 0
+    if i >= (c.param_i64("n") ?? 0) { return }
+    c.state.served += 1
+    c.write("z".repeat(65_536))
+    c.keep("${i + 1}")
+    c.after(0, c.current())
+}
+
+fn flooded(mut c: akhal.Ctx<State>) { let n: i64 = c.state.served.to_i64(); c.number(200, n) }
+
+/// `/ask`: asks `X-Url` what this request asks, and answers with what came of it.
+fn ask(mut c: akhal.Ctx<State>) {
+    let f: akhal.Fetch = akhal.Fetch {
+        url: c.header("x-url") ?? "", method: c.method(), headers: [("X-Asked", "yes")], body: c.body().to_vec(),
+        timeout_ms: (c.query_i64("ms") ?? 5000).to_u64(), max_reply: 1_000_000,
+    }
+    c.fetch(move f, asked)
+}
+
+fn asked(mut c: akhal.Ctx<State>) {
+    if c.reply_status() == 0 { let why: str = c.reply_error(); c.text(502, why); return }
+    c.set("X-Status", "${c.reply_status()}")
+    c.set("X-Seen", c.reply_header("x-seen") ?? "")
+    let body: Vec<u8> = c.reply_body().to_vec()
+    c.bytes(200, "application/octet-stream", body)
+}
+
+/// `POST /task/{name}`: the body as a task's input.
+fn task(mut c: akhal.Ctx<State>) {
+    let input: Vec<u8> = c.body().to_vec()
+    c.task(c.param("name") ?? "", input, tasked)
+}
+
+fn tasked(mut c: akhal.Ctx<State>) {
+    let body: Vec<u8> = c.reply_body().to_vec()
+    if c.reply_status() == 0 { let why: str = c.reply_error(); c.text(503, why) }
+    else { let status: u16 = c.reply_status(); c.bytes(status, "application/octet-stream", body) }
+}
+
+layer Work: akhal.Tasks needs { std.sys.Clock } {
+    fn run(name: str, input: [u8]) -> Vec<u8> fails { akhal.TaskFailed } {
+        if name == "echo" { return input.to_vec() }
+        if name == "slow" { std.sys.Clock.sleep(std.time.millis(300)); return input.to_vec() }
+        if name == "trap" { let none: Vec<u8> = []; return [none[input.len]] }
+        fail akhal.TaskFailed { why: "no task $name" }
+    }
+}
+
+fn random(mut c: akhal.Ctx<State>) { let r: Vec<u8> = c.random(5000); c.text(200, std.enc.hex_str(r)) }
+fn now(mut c: akhal.Ctx<State>) { let t: i64 = c.now(); c.number(200, t) }
+
 fn env(name: str) -> u16 needs { std.sys.Env } { (std.num.parse_u64(std.sys.Env.var(name) ?? "0") ?? 0).to_u16() }
 
 pub fn main() -> u8 {
@@ -49,13 +125,21 @@ pub fn main() -> u8 {
     r.ws("/ws", echo_ws)
     r.get("/sum", sum2)
     r.rpc("/benchmark.BenchmarkService/GetSum", get_sum)
-    provide { std.sys.Host, akhal.Native } {
+    r.get("/count/{n}", count)
+    r.get("/flood/{n}", flood)
+    r.get("/flooded", flooded)
+    r.get("/ask", ask)
+    r.post("/ask", ask)
+    r.post("/task/{name}", task)
+    r.get("/random", random)
+    r.get("/now", now)
+    provide { std.sys.Host, akhal.Native, Work } {
         let o: akhal.Options = akhal.Options {
-            port: env("PORT"), tls_port: env("TLS_PORT"), workers: 1, request_ms: 2_000, idle_ms: 4_000,
+            port: env("PORT"), tls_port: env("TLS_PORT"), workers: 1, helpers: 2, request_ms: 2_000, idle_ms: 4_000,
             engine: if std.sys.Env.var("ENGINE") == .Some("epoll") { .Epoll } else { .Auto },
             cert: std.sys.Env.var("CERT") ?? "", key: std.sys.Env.var("KEY") ?? "",
             listen: if env("H2_PORT") == 0 { [] } else { [akhal.Listen { port: env("H2_PORT"), tls: true, h2: true }] },
         }
-        try { akhal.serve(State { served: 0 }, r, o)?; 0 } catch { e => { std.sys.Stdio.eprintln("live: $e"); 1 } }
+        try { akhal.serve_with_tasks(State { served: 0 }, r, o)?; 0 } catch { e => { std.sys.Stdio.eprintln("live: $e"); 1 } }
     }
 }

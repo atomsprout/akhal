@@ -2,7 +2,7 @@
 
 ENGINE=epoll tests the epoll engine; without it the server must be on io_uring. PORT moves both ports.
 """
-import base64, hashlib, io, os, resource, shutil, select, signal, socket, ssl, subprocess, sys, tempfile, time, unittest
+import base64, hashlib, http.server, io, os, resource, shutil, select, signal, socket, ssl, subprocess, sys, tempfile, threading, time, unittest
 
 BIN = os.path.abspath(sys.argv.pop(1))
 PORT = int(os.environ.get("PORT", 18190))
@@ -17,7 +17,8 @@ def setUpModule():
     cert, key = tmp.name + "/c.pem", tmp.name + "/k.pem"
     subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes",
                     "-subj", "/CN=localhost", "-days", "2", "-out", cert, "-keyout", key], check=True, capture_output=True)
-    proc = subprocess.Popen([BIN], env={**os.environ, "PORT": str(PORT), "TLS_PORT": str(TLS_PORT), "H2_PORT": str(H2_PORT), "CERT": cert, "KEY": key})
+    proc = subprocess.Popen([BIN], env={**os.environ, "PORT": str(PORT), "TLS_PORT": str(TLS_PORT), "H2_PORT": str(H2_PORT), "CERT": cert, "KEY": key,
+                                            "SSL_CERT_FILE": cert})
     for _ in range(50):
         try:
             return socket.create_connection(("127.0.0.1", PORT)).close()
@@ -32,14 +33,25 @@ def tearDownModule():
     tmp.cleanup()
 
 
+def open_in(pid):
+    """What the process has open; a descriptor may close while it is looked at."""
+    found = []
+    for fd in os.listdir(f"/proc/{pid}/fd"):
+        try:
+            found.append(os.readlink(f"/proc/{pid}/fd/{fd}"))
+        except FileNotFoundError:
+            pass
+    return found
+
+
 def worker():
+    """The one worker. The helpers are the server's children too, and have no event loop."""
     with open(f"/proc/{proc.pid}/task/{proc.pid}/children") as f:
-        return f.read().strip()
+        return " ".join(pid for pid in f.read().split() if any("eventpoll" in link for link in open_in(pid)))
 
 
 def links():
-    folder = f"/proc/{worker()}/fd"
-    return [os.readlink(f"{folder}/{fd}") for fd in os.listdir(folder)]
+    return open_in(worker())
 
 
 class Setup(unittest.TestCase):
@@ -458,11 +470,295 @@ class Tls(Plain):
         self.assertLessEqual(fds(), before + 2)
 
 
+class Upstream(http.server.BaseHTTPRequestHandler):
+    """The other server that `/ask` asks."""
+    protocol_version = "HTTP/1.1"
+    peers = set()
+
+    def log_message(self, *_):
+        pass
+
+    def do_GET(self):
+        Upstream.peers.add(self.client_address)
+        kind = self.path.split("?")[0]
+        body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        if kind == "/junk":
+            self.wfile.write(b"SSH-2.0-nothing to see here\r\n\r\n")
+            self.close_connection = True
+        elif kind == "/slow":
+            time.sleep(1.5)
+            self.reply(b"late")
+        elif kind == "/hang-up":
+            self.close_connection = True
+        elif kind == "/cut":
+            self.wfile.write(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nshort")
+            self.close_connection = True
+        elif kind == "/to-the-end":
+            self.wfile.write(b"HTTP/1.1 200 OK\r\nX-Seen: end\r\n\r\n" + b"e" * 100_000)
+            self.close_connection = True
+        elif kind == "/chunked":
+            self.wfile.write(b"HTTP/1.1 103 Early Hints\r\nLink: a\r\n\r\nHTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nx-seen: chunks\r\n\r\n")
+            for piece in (b"5;note=1\r\nhello\r", b"\n10000\r\n" + b"c" * 65536 + b"\r\n", b"0\r\nTrailer: 1\r\n", b"\r\n"):
+                self.wfile.write(piece)
+                time.sleep(0.01)
+        elif kind == "/huge":
+            self.reply(b"h" * 1_000_001)
+        elif kind == "/missing":
+            self.reply(b"no such thing", 404)
+        else:
+            said = f"{self.command} {self.path} {self.headers['Host']} {self.headers['X-Asked']} ".encode()
+            self.reply(said + body)
+
+    def reply(self, body, status=200):
+        self.send_response(status)
+        self.send_header("X-Seen", "yes")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    do_POST = do_GET
+
+
+def read_chunks(f):
+    """Reads a chunked body piece by piece, with when each came."""
+    while True:
+        n = int(f.readline(), 16)
+        piece = f.read(n)
+        assert f.read(2) == b"\r\n"
+        if n == 0:
+            return
+        yield time.monotonic(), piece
+
+
+def read_head(f):
+    lines = []
+    while (line := f.readline()) != b"\r\n":
+        assert line, "stream ended inside a head"
+        lines.append(line.strip().lower())
+    return lines
+
+
+class Waits(unittest.TestCase):
+    """Streams, requests to other servers and tasks, over every way a request can come."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.upstream = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Upstream)
+        cls.base = f"http://127.0.0.1:{cls.upstream.server_port}"
+        threading.Thread(target=cls.upstream.serve_forever, daemon=True).start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.upstream.shutdown()
+        cls.upstream.server_close()
+
+    def setUp(self):
+        self.before = worker()
+
+    def tearDown(self):
+        self.assertEqual(worker(), self.before, "the worker died")
+
+    def connect(self):
+        s = socket.create_connection(("127.0.0.1", PORT), timeout=10)
+        self.addCleanup(s.close)
+        return s
+
+    def get(self, s, path, fields=b"", method=b"GET", body=b""):
+        s.sendall(b"%s %s HTTP/1.1\r\nHost: a\r\nContent-Length: %d\r\n%s\r\n" % (method, path, len(body), fields) + body)
+        return s.makefile("rb")
+
+    def ask(self, path, fields=b"", **more):
+        url = path if path.startswith("http") else self.base + path
+        return read_reply(self.get(self.connect(), b"/ask" + more.pop("query", b""), b"X-Url: %s\r\n" % url.encode() + fields, **more))
+
+    # ---- streams
+
+    def test_a_stream_comes_as_it_is_written(self):
+        s = self.connect()
+        f = self.get(s, b"/count/5?ms=60")
+        head = read_head(f)
+        self.assertIn(b"transfer-encoding: chunked", head)
+        self.assertIn(b"x-kind: counted", head)
+        self.assertFalse([h for h in head if h.startswith(b"content-length")])
+        pieces = list(read_chunks(f))
+        self.assertEqual([p for _, p in pieces], [b"line %d\n" % i for i in range(5)])
+        self.assertGreater(pieces[-1][0] - pieces[0][0], 0.2)
+        # The connection is there for the next request.
+        self.assertEqual(talk(s, post(b"next"), 1), [(200, b"next")])
+
+    def test_streams_and_plain_requests_in_one_pipeline(self):
+        s = self.connect()
+        s.sendall(b"GET /count/3 HTTP/1.1\r\nHost: a\r\n\r\n" * 3 + post(b"last"))
+        f = s.makefile("rb")
+        for _ in range(3):
+            read_head(f)
+            self.assertEqual(b"".join(p for _, p in read_chunks(f)), b"line 0\nline 1\nline 2\n")
+        self.assertEqual(read_reply(f), (200, b"last"))
+
+    def test_an_empty_stream_and_a_head_request(self):
+        s = self.connect()
+        f = self.get(s, b"/count/0")
+        read_head(f)
+        self.assertEqual(list(read_chunks(f)), [])
+        self.get(s, b"/count/3", method=b"HEAD")
+        self.assertIn(b"transfer-encoding: chunked", read_head(f))
+        self.assertEqual(talk(s, post(b"next"), 1), [(200, b"next")])
+
+    def test_a_stream_to_an_old_client_ends_with_the_connection(self):
+        s = self.connect()
+        s.sendall(b"GET /count/3?ms=5 HTTP/1.0\r\n\r\n")
+        f = s.makefile("rb")
+        self.assertIn(b"connection: close", read_head(f))
+        self.assertEqual(f.read(), b"line 0\nline 1\nline 2\n")
+
+    def test_a_slow_client_holds_its_stream_back(self):
+        written = lambda: read_reply(self.get(self.connect(), b"/flooded"))[1]
+        s = self.connect()
+        f = self.get(s, b"/flood/2000")
+        time.sleep(0.5)
+        first = int(written())
+        time.sleep(0.3)
+        self.assertEqual(int(written()), first, "written to a client that is not reading")
+        read_head(f)
+        self.assertEqual(sum(len(p) for _, p in read_chunks(f)), 2000 * 65_536)
+
+    def test_clients_that_leave_in_the_middle(self):
+        before = len(links())  # with the connections kept to the other server
+        for path in (b"/count/1000?ms=5", b"/flood/100000", b"/count/1000?ms=1"):
+            for _ in range(20):
+                s = self.connect()
+                self.get(s, path).readline()
+                s.close()
+        time.sleep(1)
+        self.assertLessEqual(len(links()), before + 2)
+
+    def test_streams_over_http2(self):
+        code, out = curl(f"http://127.0.0.1:{PORT}/count/4?ms=20")
+        self.assertEqual((code, out), (0, b"".join(b"line %d\n" % i for i in range(4))))
+        code, out = curl("-o", "/dev/null", "-w", "%{size_download}", f"http://127.0.0.1:{PORT}/flood/300")
+        self.assertEqual((code, out), (0, b"%d" % (300 * 65_536)))
+        code, out = curl("-I", f"http://127.0.0.1:{PORT}/count/4?ms=20")
+        self.assertTrue(out.startswith(b"HTTP/2 200"), out)
+        code, out = curl(f"http://127.0.0.1:{PORT}/count/0")
+        self.assertEqual((code, out), (0, b""))
+
+    def test_waits_over_http2_do_not_hold_the_connection(self):
+        base = f"http://127.0.0.1:{PORT}"
+        args = ["-Z"]
+        for ms in (600, 500, 400, 300, 200, 100):
+            args += ["-d", f"b{ms}", f"{base}/wait/{ms}", "--next", "-s", "--http2-prior-knowledge"] if ms != 100 else ["-d", "b100", f"{base}/wait/100"]
+        start = time.monotonic()
+        code, out = curl(*args)
+        self.assertEqual(code, 0)
+        for ms in (600, 500, 400, 300, 200, 100):
+            self.assertIn(b"%d:b%d" % (ms, ms), out)
+        self.assertTrue(0.6 <= time.monotonic() - start < 1.5, "the waits were taken one after another, or not at all")
+
+    def test_a_stream_over_tls(self):
+        out = subprocess.run(["curl", "-sk", "--http2", f"https://127.0.0.1:{H2_PORT}/count/3?ms=10",
+                              f"https://127.0.0.1:{TLS_PORT}/count/3?ms=10"], capture_output=True, timeout=30)
+        self.assertEqual(out.stdout, b"line 0\nline 1\nline 2\n" * 2)
+
+    # ---- other servers
+
+    def test_what_is_asked_and_answered(self):
+        host = self.base[7:].encode()
+        self.assertEqual(self.ask("/a/b?c=d"), (200, b"GET /a/b?c=d " + host + b" yes "))
+        self.assertEqual(self.ask("/p", method=b"POST", body=b"body" * 50_000), (200, b"POST /p " + host + b" yes " + b"body" * 50_000))
+        self.assertEqual(self.ask(self.base), (200, b"GET / " + host + b" yes "))
+        self.assertEqual(self.ask("/missing"), (200, b"no such thing"))
+
+    def test_every_way_a_body_can_end(self):
+        self.assertEqual(self.ask("/chunked"), (200, b"hello" + b"c" * 65_536))
+        self.assertEqual(self.ask("/to-the-end"), (200, b"e" * 100_000))
+
+    def test_why_there_is_no_answer(self):
+        with socket.create_server(("127.0.0.1", 0)) as closed:
+            nobody = closed.getsockname()[1]
+        for path, why in (("/junk", b"not HTTP"), ("/cut", b"closed before the whole answer"), ("/hang-up", b"closed before it answered"),
+                          ("/huge", b"too large"), (f"http://127.0.0.1:{nobody}/", b"cannot connect"),
+                          ("http://no-such-host.invalid/", b"unknown host"), ("ftp://a/", b"unknown host"), ("http://user:pw@a/", b"unknown host"),
+                          (f"https://127.0.0.1:{self.upstream.server_port}/", b"TLS handshake failed"),
+                          (f"https://127.0.0.1:{TLS_PORT}/sum", b"certificate is not valid")):
+            status, body = self.ask(path)
+            self.assertEqual(status, 502, path)
+            self.assertIn(why, body, path)
+        start = time.monotonic()
+        self.assertEqual(self.ask("/slow", query=b"?ms=200"), (502, b"timed out"))
+        self.assertLess(time.monotonic() - start, 1)
+
+    def test_a_certificate_for_the_name(self):
+        self.assertEqual(self.ask(f"https://localhost:{TLS_PORT}/sum?a=2&b=3"), (200, b"5"))
+
+    def test_connections_are_used_again(self):
+        self.ask("/warm")
+        Upstream.peers.clear()
+        for _ in range(30):
+            self.assertEqual(self.ask("/x")[0], 200)
+        self.assertLessEqual(len(Upstream.peers), 2)
+
+    def test_many_at_once_and_others_meanwhile(self):
+        start = time.monotonic()
+        crowd = [self.get(self.connect(), b"/ask", b"X-Url: %s/slow\r\n" % self.base.encode()) for _ in range(40)]
+        self.assertEqual(talk(self.connect(), post(b"meanwhile"), 1), [(200, b"meanwhile")])
+        self.assertLess(time.monotonic() - start, 1)
+        self.assertEqual([read_reply(f) for f in crowd], [(200, b"late")] * 40)
+        self.assertLess(time.monotonic() - start, 6)
+
+    def test_askers_that_leave(self):
+        for _ in range(30):
+            s = self.connect()
+            self.get(s, b"/ask", b"X-Url: %s/slow\r\n" % self.base.encode())
+            s.close()
+        time.sleep(2)
+        self.assertEqual(self.ask("/x")[0], 200)
+        self.assertLess(len(links()), 80)  # up to 64 are kept for later
+
+    def test_asking_over_http2(self):
+        code, out = curl("-H", f"X-Url: {self.base}/h2", f"http://127.0.0.1:{PORT}/ask")
+        self.assertEqual((code, out.split()[:2]), (0, [b"GET", b"/h2"]))
+
+    # ---- tasks
+
+    def task(self, name, body=b"", s=None):
+        return self.get(s or self.connect(), b"/task/" + name, method=b"POST", body=body)
+
+    def test_a_task_and_its_answer(self):
+        blob = os.urandom(900_000)
+        self.assertEqual(read_reply(self.task(b"echo", blob)), (200, blob))
+        self.assertEqual(read_reply(self.task(b"echo")), (200, b""))
+        self.assertEqual(read_reply(self.task(b"none")), (500, b"no task none"))
+
+    def test_slow_tasks_do_not_hold_the_worker(self):
+        start = time.monotonic()
+        crowd = [self.task(b"slow", b"%d" % i) for i in range(6)]
+        self.assertEqual(talk(self.connect(), post(b"meanwhile"), 1), [(200, b"meanwhile")])
+        self.assertLess(time.monotonic() - start, 0.25)
+        self.assertEqual([read_reply(f) for f in crowd], [(200, b"%d" % i) for i in range(6)])
+        self.assertTrue(0.85 < time.monotonic() - start < 2, "two helpers take six tasks of 0.3 s in 0.9 s")
+
+    def test_a_task_that_traps(self):
+        status, why = read_reply(self.task(b"trap"))
+        self.assertEqual(status, 503)
+        self.assertIn(b"helper stopped", why)
+        time.sleep(0.3)
+        self.assertEqual([read_reply(self.task(b"echo", b"back")) for _ in range(4)], [(200, b"back")] * 4)
+
+    # ---- the rest
+
+    def test_random_bytes_and_the_time(self):
+        seen = {read_reply(self.get(self.connect(), b"/random"))[1] for _ in range(5)}
+        self.assertEqual(len(seen), 5)
+        blocks = [s[i:i + 64] for s in seen for i in range(0, 10_000, 64)]
+        self.assertEqual(len(set(blocks)), len(blocks))
+        self.assertAlmostEqual(int(read_reply(self.get(self.connect(), b"/now"))[1]), time.time(), delta=2)
+
+
 class Scarce(unittest.TestCase):
     def test_service_returns_after_running_out_of_descriptors(self):
         port = PORT + 3
         few = subprocess.Popen([BIN], env={**os.environ, "PORT": str(port), "TLS_PORT": "0"},
-                               preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_NOFILE, (40, 40)))
+                               preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_NOFILE, (44, 44)))
         self.addCleanup(few.wait)
         self.addCleanup(few.terminate)
         time.sleep(0.5)

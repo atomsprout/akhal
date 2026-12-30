@@ -9,6 +9,7 @@ pub struct Routes<S> {
     priv entries: Vec<Entry<S>>,
 }
 
+/// An application with no routes yet.
 pub fn routes<S>() -> Routes<S> { Routes { layers: [], entries: [] } }
 
 /// Adds middleware for the routes registered after it, in order.
@@ -22,11 +23,17 @@ pub fn Routes.on<S>(mut r: Routes<S>, method: http.Method, path: str, handler: f
     r.entries.push(Entry { method, path: path.clone(), chain })
 }
 
+/// Registers `handler` for `GET`, and for `HEAD`, which gets the same answer without its body.
 pub fn Routes.get<S>(mut r: Routes<S>, path: str, handler: fn(mut Ctx<S>)) { r.on(.Get, path, handler) }
+/// Registers `handler` for `POST`.
 pub fn Routes.post<S>(mut r: Routes<S>, path: str, handler: fn(mut Ctx<S>)) { r.on(.Post, path, handler) }
+/// Registers `handler` for `PUT`.
 pub fn Routes.put<S>(mut r: Routes<S>, path: str, handler: fn(mut Ctx<S>)) { r.on(.Put, path, handler) }
+/// Registers `handler` for `PATCH`.
 pub fn Routes.patch<S>(mut r: Routes<S>, path: str, handler: fn(mut Ctx<S>)) { r.on(.Patch, path, handler) }
+/// Registers `handler` for `DELETE`.
 pub fn Routes.delete<S>(mut r: Routes<S>, path: str, handler: fn(mut Ctx<S>)) { r.on(.Delete, path, handler) }
+/// Registers `handler` for `OPTIONS`.
 pub fn Routes.options<S>(mut r: Routes<S>, path: str, handler: fn(mut Ctx<S>)) { r.on(.Options, path, handler) }
 
 /// Adds every route of `inner` under `prefix`, behind the middleware `r` has so far.
@@ -125,6 +132,17 @@ pub fn build<S>(move state: S, r: Routes<S>) -> Ctx<S> fails { http.RouteConflic
         document: Document.new(),
         then: .None,
         wait_ms: 0,
+        running: .None,
+        ask: .Time,
+        reply: no_reply(),
+        kept: "",
+        flow: .Whole,
+        waits: [],
+        wait_thens: [],
+        stubs: [],
+        unix: 0,
+        key: [0; 32],
+        keyed: false,
         out: std.bytes.Bytes.new(),
         date: http.date_header(std.time.Timestamp { ns: 0 }),
         ws: false,

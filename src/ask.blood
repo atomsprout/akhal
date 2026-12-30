@@ -1,0 +1,229 @@
+/// What a handler can ask for and have answered later, while its worker serves others: a request to
+/// another server, and work that blocks, done by a helper process.
+///
+/// A handler is a plain function, so it opens no files and no sockets. It says what it wants and
+/// names the handler that goes on with the answer.
+namespace akhal
+
+/// What a request waits for.
+priv enum Ask {
+    Time,
+    Http { host: str, port: u16, tls: bool, no_body: bool, wire: std.bytes.Bytes, max: u64 },
+    Task { name: str, input: std.bytes.Bytes },
+}
+
+/// What came of it. `error` is empty when an answer came.
+priv struct Reply { status: u16, error: str, head: std.bytes.Bytes, body: std.bytes.Bytes }
+
+priv fn no_reply() -> Reply { Reply { status: 0, error: "", head: std.bytes.Bytes.new(), body: std.bytes.Bytes.new() } }
+priv fn failed(error: str) -> Reply { Reply { status: 0, error: error.clone(), head: std.bytes.Bytes.new(), body: std.bytes.Bytes.new() } }
+
+/// The most a reply's body may be unless `Fetch.max_reply` says otherwise.
+pub const MAX_REPLY: u64 = 8 * 1024 * 1024
+/// How long a task may take before its request goes on without it.
+pub const TASK_MS: u64 = 30_000
+
+/// A request to another server.
+pub struct Fetch {
+    /// `http://` or `https://`, a host, and maybe a port, a path and a query. Characters a URL may
+    /// not hold have to be percent-encoded already.
+    pub url: str,
+    pub method: http.Method = .Get,
+    /// Akhal writes `Host`, `Content-Length` and `Connection` itself.
+    pub headers: Vec<(str, str)> = [],
+    pub body: Vec<u8> = [],
+    /// How long all of it may take: the name lookup, the connection and the whole answer.
+    pub timeout_ms: u64 = 10_000,
+    pub max_reply: u64 = MAX_REPLY,
+}
+
+/// Sends a request to another server and runs `then` with the answer, or with why there is none. The
+/// worker serves others meanwhile. Call it as the last thing in a handler, as `after`: status and
+/// headers set so far are kept, a body is not.
+///
+/// `then` reads the answer with `reply_status`, `reply_header`, `reply_body` and `reply_json`. An
+/// answer of 404 or 500 is an answer; `reply_error` tells when there was none. The certificate of an
+/// `https` server is checked against the system's. Redirects are not followed.
+pub fn Ctx.fetch<S>(mut c: Ctx<S>, move f: Fetch, then: fn(mut Ctx<S>)) {
+    c.wait_ms = std.num.min(f.timeout_ms, MAX_WAIT_MS)
+    c.then = .Some(then)
+    c.ask = outgoing(f)
+}
+
+/// Hands `input` to `Tasks.run` in a helper process and runs `then` with what it returns. This is the
+/// place for whatever blocks: files, databases, a slow hash. Call it as the last thing in a handler,
+/// as `after`.
+///
+/// `then` reads the answer with `reply_body` or `reply_json`, and finds `reply_status` 200 when the
+/// task did its work, 500 when it failed, and 0 when it gave no answer. `Options.helpers` says how
+/// many helpers there are; with none, there is no answer.
+pub fn Ctx.task<S>(mut c: Ctx<S>, name: str, input: [u8], then: fn(mut Ctx<S>)) {
+    c.wait_ms = TASK_MS
+    c.then = .Some(then)
+    let copy: std.bytes.Bytes = std.bytes.Bytes.new()
+    copy.push_bytes(input)
+    c.ask = .Task { name: name.clone(), input: move copy }
+}
+
+/// The status of the answer the handler was run with, or 0 when none came.
+pub fn Ctx.reply_status<S>(c: Ctx<S>) -> u16 { c.reply.status }
+
+/// Why no answer came, or the empty string when one did.
+pub fn Ctx.reply_error<S>(c: Ctx<S>) -> str { c.reply.error.clone() }
+
+/// The answer's body.
+pub fn Ctx.reply_body<S>(c: Ctx<S>) -> [u8] from { c } { c.reply.body.view_of() }
+
+/// The answer's body decoded as JSON.
+pub fn Ctx.reply_json<S, T: std.Json>(c: Ctx<S>) -> T fails { std.json.Bad } { std.json.decode_bytes<T>(c.reply.body)? }
+
+/// The first header `name` of the answer, in any letter case.
+pub fn Ctx.reply_header<S>(c: Ctx<S>, name: str) -> Option<str> {
+    let lines: [u8] = c.reply.head.view_of()
+    let want: [u8] = name
+    let at: u64 = 0
+    while at < lines.len {
+        let end: u64 = std.bytes.find_byte(lines, at, lines.len, '\n')
+        let colon: u64 = std.bytes.find_byte(lines, at, end, ':')
+        if colon < end && colon - at == want.len && std.bytes.eq_ignore_ascii_case(lines, at, colon, name) {
+            return .Some(std.text.from_utf8_lossy(std.bytes.trim_ascii(lines[colon + 1..end])))
+        }
+        at = end + 1
+    }
+    .None
+}
+
+/// Keeps a text with the request across `after`, `fetch` and `task`, in place of the one before. The
+/// request itself, its parameters and its body are there after a wait without it.
+pub fn Ctx.keep<S>(mut c: Ctx<S>, text: str) { c.kept = text.clone() }
+
+/// What `keep` was last given for this request.
+pub fn Ctx.kept<S>(c: Ctx<S>) -> str { c.kept.clone() }
+
+/// The time, in seconds since 1970, as the worker last read it: at most a second old.
+pub fn Ctx.now<S>(c: Ctx<S>) -> i64 { c.unix }
+
+/// `n` random bytes fit for keys and session names.
+pub fn Ctx.random<S>(mut c: Ctx<S>, n: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let count: u8 = 0
+    while out.len() < n {
+        // Each key makes at most 128 blocks, so the counter stays below the byte the next key takes.
+        let block: [u8; 32] = std.crypto.hmac_sha256(c.key, [count])
+        for b in block { if out.len() < n { out.push(b) } }
+        count += 1
+        if count == 128 { c.key = std.crypto.hmac_sha256(c.key, [255u8]); count = 0 }
+    }
+    // The key moves on, so that what it gave cannot be worked out from the one that is left.
+    c.key = std.crypto.hmac_sha256(c.key, [255u8])
+    out
+}
+
+/// In tests, the answer the next `fetch` or `task` gets from `Ctx.exchange`, which asks nobody. A
+/// `status` of 0 is no answer, for the reason `body`.
+pub fn Ctx.stub_reply<S>(mut c: Ctx<S>, status: u16, body: str) {
+    if status == 0 { c.stubs.push(failed(body)); return }
+    let r: Reply = no_reply()
+    r.status = status
+    r.body.push_str(body)
+    c.stubs.push(move r)
+}
+
+/// The next stubbed answer.
+priv fn stubbed<S>(mut c: Ctx<S>) -> Reply {
+    if c.stubs.is_empty() { return failed("no stub_reply left for this request") }
+    (try c.stubs.remove(0)).ok() ?? failed("no stub_reply left for this request")
+}
+
+/// `f` as it goes over the wire. What is not a request leads to one that finds no host.
+priv fn outgoing(f: Fetch) -> Ask {
+    let none: Ask = .Http { host: "", port: 0, tls: false, no_body: false, wire: std.bytes.Bytes.new(), max: 0 }
+    let url: [u8] = f.url
+    for b in url { if b <= ' ' || b >= 0x7f { return none } }
+    let tls: bool = f.url.starts_with("https://")
+    if !tls && !f.url.starts_with("http://") { return none }
+    let from: u64 = if tls { 8 } else { 7 }
+    let end: u64 = from
+    while end < url.len && url[end] != '/' && url[end] != '?' && url[end] != '#' {
+        // A name and password in a URL are a mistake more often than not.
+        if url[end] == '@' { return none }
+        end += 1
+    }
+    let place: [u8] = url[from..end]
+    let port: u64 = if tls { 443 } else { 80 }
+    let host: [u8] = place
+    let colon: u64 = place.len
+    for i in 0..place.len { if place[i] == ':' { colon = i } else if place[i] == ']' { colon = place.len } }
+    if colon < place.len {
+        port = (parse_i64(place[colon + 1..place.len]) ?? 0).to_u64()
+        host = place[0..colon]
+    }
+    if port == 0 || port > 65_535 || host.len == 0 { return none }
+    if host[0] == '[' && host[host.len - 1] == ']' { host = host[1..host.len - 1] }
+    let stop: u64 = std.bytes.find_byte(url, end, url.len, '#')
+    let wire: std.bytes.Bytes = std.bytes.Bytes.new()
+    wire.push_str(http.method_name(f.method))
+    wire.push_byte(' ')
+    if end == stop || url[end] == '?' { wire.push_byte('/') }
+    wire.push_bytes(url[end..stop])
+    wire.push_str(" HTTP/1.1\r\nHost: ")
+    wire.push_bytes(place)
+    wire.push_str("\r\n")
+    for h in f.headers {
+        let name: [u8] = h.0
+        let value: [u8] = h.1
+        let ok: bool = name.len > 0
+        for b in name { if !http.is_tchar(b) { ok = false } }
+        for b in value { if !http.is_field_byte(b) { ok = false } }
+        for own in ["host", "content-length", "connection", "transfer-encoding"] {
+            if std.bytes.eq_ignore_ascii_case(name, 0, name.len, own) { ok = false }
+        }
+        if !ok { continue }
+        wire.push_bytes(name)
+        wire.push_str(": ")
+        wire.push_bytes(value)
+        wire.push_str("\r\n")
+    }
+    if !f.body.is_empty() || f.method is .Post | .Put | .Patch {
+        wire.push_str("Content-Length: ")
+        wire.push_u64(f.body.len())
+        wire.push_str("\r\n")
+    }
+    wire.push_str("\r\n")
+    wire.push_bytes(f.body)
+    .Http { host: std.text.from_utf8_lossy(host), port: port.to_u16(), tls, no_body: f.method is .Head, wire: move wire, max: f.max_reply }
+}
+
+// ---- tasks
+
+/// A task that did not do its work. `Ctx.reply_body` is `why`.
+@derive(Show)
+pub struct TaskFailed { pub why: str }
+
+/// The work `Ctx.task` hands to the helper processes. Write a `layer` of it, and provide the layer in
+/// `main` beside `akhal.Native`.
+///
+/// Every helper runs one task at a time. It is a process of its own, forked after `main` has built the
+/// layer, so a connection the layer opened would be shared by all of them: open what a task needs in
+/// `run`.
+pub service Tasks default Tasks.None {
+    fn run(name: str, input: [u8]) -> Vec<u8> fails { TaskFailed }
+}
+
+/// No tasks.
+pub layer Tasks.None: Tasks {
+    fn run(name: str, _input: [u8]) -> Vec<u8> fails { TaskFailed } { fail TaskFailed { why: "no task is called $name" } }
+}
+
+/// A helper process, until it is told to stop.
+priv fn help() needs { Native, Tasks } {
+    while Native.job_wait() {
+        let name: Vec<u8> = Vec.filled(Native.job_size(false), 0)
+        Native.job_copy(false, mut name)
+        let input: Vec<u8> = Vec.filled(Native.job_size(true), 0)
+        Native.job_copy(true, mut input)
+        try { let answer: Vec<u8> = Tasks.run(std.text.from_utf8_lossy(name), input)?; Native.job_done(true, answer) } catch {
+            TaskFailed { why } => Native.job_done(false, why),
+        }
+    }
+}

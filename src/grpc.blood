@@ -160,13 +160,22 @@ priv fn call<S>(mut c: Ctx<S>) needs { Native } {
         write_response(mut c)
         return
     }
-    // Room for the frame's own five bytes, filled in once the handler has written its message.
-    c.out_body.clear()
-    for _i in 0..GRPC_HEAD { c.out_body.push_byte(0) }
+    grpc_room(mut c)
     c.step = c.table.starts[c.route]
     c.stop = c.table.starts[c.route + 1]
     c.next()
-    if c.then is .Some(_) { return }
+    settle_answer(mut c)
+}
+
+/// Leaves room for the frame's own five bytes, filled in once the handler has written its message.
+priv fn grpc_room<S>(mut c: Ctx<S>) {
+    c.out_body.clear()
+    for _i in 0..GRPC_HEAD { c.out_body.push_byte(0) }
+}
+
+/// Turns the message the handler has written into the answer to its call.
+priv fn grpc_frame<S>(mut c: Ctx<S>) {
+    if c.h2_stream == 0 || c.out_body.len() < GRPC_HEAD { return }
     let len: u64 = c.out_body.len() - GRPC_HEAD
     let frame: [u8] = [0, (len >> 24).to_u8(), (len >> 16).to_u8(), (len >> 8).to_u8(), len.to_u8()]
     let head: [u8] = c.out_body.slice_mut(0, GRPC_HEAD)
@@ -175,5 +184,4 @@ priv fn call<S>(mut c: Ctx<S>) needs { Native } {
     c.kind = "application/grpc"
     c.trailers.clear()
     c.trailers.push_str("grpc-status: 0\r\n")
-    write_response(mut c)
 }

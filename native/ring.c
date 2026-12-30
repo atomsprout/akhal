@@ -10,6 +10,7 @@
 // whose only use of it is a faster byte swap; without it <linux/swab.h> has the same in C.
 #define _ASM_X86_SWAB_H
 #include <liburing.h>
+#include <poll.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -25,7 +26,7 @@
 #define BATCH 512u
 
 // `user_data` is the kind above bit 32 and the connection below it. src/ring.blood has the same list.
-enum { IGNORE, ACCEPT, RECV, SEND };
+enum { IGNORE, ACCEPT, RECV, SEND, SIDE };
 
 struct ring {
     struct io_uring io;
@@ -92,6 +93,13 @@ void akhal_ring_send(uint64_t ring, int32_t fd, uint32_t id, const uint8_t *buf,
     struct io_uring_sqe *sqe = next_sqe((struct ring *)(uintptr_t)ring);
     io_uring_prep_send(sqe, fd, buf, len > INT32_MAX ? INT32_MAX : len, MSG_NOSIGNAL);
     io_uring_sqe_set_data64(sqe, tag(SEND, id));
+}
+
+// One SIDE event when `fd` has something to read, now or later.
+void akhal_ring_watch(uint64_t ring, int32_t fd) {
+    struct io_uring_sqe *sqe = next_sqe((struct ring *)(uintptr_t)ring);
+    io_uring_prep_poll_add(sqe, fd, POLLIN);
+    io_uring_sqe_set_data64(sqe, tag(SIDE, 0));
 }
 
 static void cancel(struct ring *r, uint64_t what) {

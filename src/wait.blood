@@ -1,31 +1,70 @@
 /// Requests that wait without holding up their worker.
 ///
-/// A waiting request leaves the worker's `Ctx`: its bytes stay at the front of its connection's
-/// buffer, and the rest is kept in a `Parked` until the time comes.
+/// A waiting request leaves the worker's `Ctx` for a `Parked`, until its time or its answer comes. A
+/// request over HTTP/1.1 holds its connection meanwhile, so its bytes stay at the front of the
+/// connection's buffer. One on a stream of its own takes its bytes along, and the connection goes on.
 namespace akhal
 
 /// The longest wait, one day.
 priv const MAX_WAIT_MS: u64 = 86_400_000
-priv const NO_CONN: u32 = 0xffff_ffff
+/// A stream whose client has this much still to take is not given more.
+priv const STREAM_AHEAD: u64 = 64 * 1024
+/// How soon such a stream is looked at again.
+priv const STREAM_RETRY_US: i64 = 10_000
 
 /// Runs `then` after `ms` milliseconds, on the same request, and answers with what it sets. The
 /// worker serves other requests meanwhile. Call it as the last thing in a handler: what the
-/// handler has set as body is dropped, status and headers are kept, and code after `c.next()` in
-/// middleware runs before the wait and not after it.
+/// handler has set as body is dropped, unless it is a `stream`, status and headers are kept, and
+/// code after `c.next()` in middleware runs before the wait and not after it.
 pub fn Ctx.after<S>(mut c: Ctx<S>, ms: u64, then: fn(mut Ctx<S>)) {
     c.wait_ms = std.num.min(ms, MAX_WAIT_MS)
     c.then = .Some(then)
+    c.ask = .Time
 }
 
-priv struct Parked<S> {
-    /// `NO_CONN` once the connection has closed.
-    conn: u32,
-    then: fn(mut Ctx<S>),
+/// Runs the handler that calls it once more after `ms` milliseconds, as `after` runs another. A
+/// function that names itself as the handler to go on with does not compile, so this is how one takes
+/// turns: it finds how far it is with `kept`.
+pub fn Ctx.again<S>(mut c: Ctx<S>, ms: u64) { c.after(ms, c.current()) }
+
+/// The handler that runs now, or the one that was gone on with, to give to `fetch` or `task` when the
+/// same one is to read the answer. In middleware, call it before `next`.
+pub fn Ctx.current<S>(c: Ctx<S>) -> fn(mut Ctx<S>) {
+    if c.running is .Some(f) { return f }
+    // Only a handler can ask, and `running` is set before each.
+    c.table.chain[0]
+}
+
+/// What it goes on with is kept beside it, in `Worker.thens` or `Ctx.wait_thens`: a function cannot be
+/// taken out of a list with the rest.
+priv struct Parked {
+    /// Goes up each time the slot is used, so that a timer or an answer for a request that has gone
+    /// does not reach the one that took its place.
+    serial: u32 = 0,
+    live: bool = true,
+    conn: u32 = 0,
+    /// The connection's own number: another may have its slot by now.
+    owner: u64 = 0,
+    /// The HTTP/2 stream, or 0 when the whole connection waits.
+    stream: u32,
+    /// The request's bytes, when `stream` is not 0.
+    wire: std.bytes.Bytes,
+    ask: Ask,
+    wait_ms: u64,
+    /// The call to another server or a helper, or 0.
+    call: u64 = 0,
+    reply: Reply,
+    /// The next stream of the connection whose wait is over and that waits for a send, from 1.
+    next: u32 = 0,
+    /// When a stream's client was first found not to take what it has.
+    stuck: i64 = 0,
     head: http.RequestHead,
     end: u64,
     body_from: u64,
     body_to: u64,
     chunked: std.bytes.Bytes,
+    inflated: std.bytes.Bytes,
+    unpacked: bool,
     route: u64,
     params: [http.ParamSpan; 16],
     param_count: u64,
@@ -34,10 +73,12 @@ priv struct Parked<S> {
     close: bool,
     squeeze: bool,
     encoded: bool,
+    flow: Flow,
+    kept: str,
 }
 
 @derive(Copy)
-priv struct Timer { at: i64, slot: u32 }
+priv struct Timer { at: i64, slot: u32, serial: u32 }
 
 /// A binary heap with the earliest timer first.
 priv fn timer_push(mut heap: Vec<Timer>, t: Timer) {
@@ -72,65 +113,141 @@ priv fn timer_pop(mut heap: Vec<Timer>) -> Timer {
     first
 }
 
+/// Takes the request out of `c`, which asked to wait.
+priv fn lift<S>(mut c: Ctx<S>) -> Parked {
+    c.then = .None
+    let flow: Flow = c.flow
+    c.flow = .Whole
+    Parked {
+        stream: c.h2_stream, wire: std.bytes.Bytes.new(),
+        ask: std.mem.replace(mut c.ask, .Time), wait_ms: c.wait_ms, reply: no_reply(),
+        head: c.head,
+        end: c.end - c.base, body_from: c.body_from - c.base, body_to: c.body_to - c.base,
+        chunked: std.mem.replace(mut c.chunked, std.bytes.Bytes.new()),
+        inflated: if c.unpacked { std.mem.replace(mut c.inflated, std.bytes.Bytes.new()) } else { std.bytes.Bytes.new() },
+        unpacked: c.unpacked,
+        route: c.route, params: c.params, param_count: c.param_count,
+        code: c.code, fields: std.mem.replace(mut c.fields, std.bytes.Bytes.new()),
+        close: c.close, squeeze: c.squeeze, encoded: c.encoded,
+        flow, kept: std.mem.replace(mut c.kept, ""),
+    }
+}
+
+/// Puts a request back in `c`, whose `rx` holds its bytes, and runs what it waited to go on with.
+priv fn go_on<S>(mut c: Ctx<S>, move p: Parked, then: fn(mut Ctx<S>)) needs { Native } {
+    reset(mut c)
+    c.base = 0
+    c.end = p.end
+    c.body_from = p.body_from
+    c.body_to = p.body_to
+    c.head = p.head
+    c.route = p.route
+    c.params = p.params
+    c.param_count = p.param_count
+    c.code = p.code
+    c.close = p.close
+    c.squeeze = p.squeeze
+    c.encoded = p.encoded
+    c.unpacked = p.unpacked
+    c.flow = p.flow
+    c.h2_stream = p.stream
+    // Nothing is left of the chain.
+    c.step = c.stop
+    let Parked { chunked, inflated, fields, kept, reply, .. } = move p
+    c.chunked = move chunked
+    if c.unpacked { c.inflated = move inflated }
+    c.fields = move fields
+    c.kept = move kept
+    c.reply = move reply
+    if c.table.is_rpc[c.route] { grpc_room(mut c) }
+    c.running = .Some(then)
+    then(mut c)
+    settle_answer(mut c)
+}
+
+/// Files a request away and starts what it waits for. Its slot.
+priv fn file<S>(mut w: Worker<S>, id: u64, move p: Parked, then: fn(mut Ctx<S>)) -> u32 needs { Native } {
+    let slot: u32 = (try w.parked_free.pop()).ok() ?? w.parked.len().to_u32()
+    let serial: u32 = if slot.to_u64() < w.parked.len() { w.parked[slot.to_u64()].serial % 0xffff_ffff + 1 } else { 1 }
+    p.serial = serial
+    p.conn = id.to_u32()
+    p.owner = w.conns[id].serial
+    let user: u64 = (slot.to_u64() << 32) | serial.to_u64()
+    match p.ask {
+        .Time => {},
+        .Http { host, port, tls, no_body, wire, max } => {
+            p.call = Native.call_http(user, host, port.to_u32(), tls, no_body, wire, max)
+            if p.call == 0 { p.reply = failed("out of memory"); p.wait_ms = 0 }
+        },
+        .Task { name, input } => {
+            p.call = Native.call_task(user, name, input)
+            if p.call == 0 { p.reply = failed("out of memory"); p.wait_ms = 0 }
+        },
+    }
+    p.ask = .Time
+    // Not `w.us`: the request may have come in after that was read, and must not be answered early.
+    timer_push(mut w.timers, Timer { at: Native.now_us() + p.wait_ms.to_i64() * 1000, slot, serial })
+    if slot.to_u64() == w.parked.len() { w.parked.push(move p); w.thens.push(then) }
+    else { w.parked[slot.to_u64()] = move p; w.thens[slot.to_u64()] = then }
+    slot
+}
+
+/// Takes a request out of its slot, which is free from here on.
+priv fn unfile<S>(mut w: Worker<S>, slot: u64) -> Parked needs { Native } {
+    let empty: Parked = Parked {
+        serial: w.parked[slot].serial, live: false, stream: 0, wire: std.bytes.Bytes.new(), ask: .Time, wait_ms: 0,
+        reply: no_reply(), head: NO_HEAD, end: 0, body_from: 0, body_to: 0,
+        chunked: std.bytes.Bytes.new(), inflated: std.bytes.Bytes.new(), unpacked: false, route: 0,
+        params: w.parked[slot].params, param_count: 0, code: 0, fields: std.bytes.Bytes.new(),
+        close: false, squeeze: false, encoded: false, flow: .Whole, kept: "",
+    }
+    let p: Parked = std.mem.replace(mut w.parked[slot], move empty)
+    if p.call != 0 { Native.call_free(p.call); p.call = 0 }
+    w.parked_free.push(slot.to_u32())
+    p
+}
+
 /// Sets aside the request in `c`, whose bytes are at the front of the connection's `held`.
 priv fn park<S>(mut w: Worker<S>, id: u64) needs { Native } {
     if w.c.then is .Some(then) {
-        let p: Parked<S> = Parked {
-            conn: id.to_u32(), then, head: w.c.head,
-            end: w.c.end - w.c.base, body_from: w.c.body_from - w.c.base, body_to: w.c.body_to - w.c.base,
-            chunked: std.mem.replace(mut w.c.chunked, std.bytes.Bytes.new()),
-            route: w.c.route, params: w.c.params, param_count: w.c.param_count,
-            code: w.c.code, fields: std.mem.replace(mut w.c.fields, std.bytes.Bytes.new()),
-            close: w.c.close, squeeze: w.c.squeeze, encoded: w.c.encoded,
-        }
-        let slot: u32 = (try w.parked_free.pop()).ok() ?? w.parked.len().to_u32()
-        if slot.to_u64() == w.parked.len() { w.parked.push(move p) } else { w.parked[slot.to_u64()] = move p }
-        w.conns[id].parked = slot + 1
-        // Not `w.us`: the request may have come in after that was read, and must not be answered early.
-        timer_push(mut w.timers, Timer { at: Native.now_us() + w.c.wait_ms.to_i64() * 1000, slot })
+        let p: Parked = lift(mut w.c)
+        w.conns[id].parked = file(mut w, id, move p, then) + 1
     }
-    w.c.then = .None
 }
 
-/// Forgets the request a closing connection had waiting. Its timer still runs, and frees the slot.
-priv fn unpark<S>(mut w: Worker<S>, id: u64) {
-    if w.conns[id].parked != 0 { w.parked[(w.conns[id].parked - 1).to_u64()].conn = NO_CONN }
+/// Files the requests that `feed` found waiting on streams of their own.
+priv fn park_streams<S>(mut w: Worker<S>, id: u64) needs { Native } {
+    if w.c.waits.is_empty() { return }
+    let waits: Vec<Parked> = std.mem.replace(mut w.c.waits, [])
+    let thens: Vec<fn(mut Ctx<S>)> = w.c.wait_thens.clone()
+    w.c.wait_thens.clear()
+    let i: u64 = 0
+    for p in move waits { let _ = file(mut w, id, move p, thens[i]); i += 1; w.conns[id].streams += 1 }
+}
+
+/// Forgets the request a closing connection had waiting. Those on streams are found to have lost
+/// their connection when their time or their answer comes.
+priv fn unpark<S>(mut w: Worker<S>, id: u64) needs { Native } {
+    if w.conns[id].parked != 0 { let _ = unfile(mut w, (w.conns[id].parked - 1).to_u64()) }
     w.conns[id].parked = 0
     w.conns[id].due = false
 }
 
-/// Answers the waiting request of `id` into `c.out`. False when it chose to wait again.
+/// Answers the waiting request of `id` into `c.out`. False when it chose to wait again and has
+/// nothing to send first.
 priv fn resume<S>(mut w: Worker<S>, id: u64) -> bool needs { Native } {
     let slot: u64 = (w.conns[id].parked - 1).to_u64()
+    let then: fn(mut Ctx<S>) = w.thens[slot]
+    let p: Parked = unfile(mut w, slot)
     w.conns[id].parked = 0
     w.conns[id].due = false
     std.mem.swap(mut w.c.rx, mut w.conns[id].held)
-    reset(mut w.c)
-    std.mem.swap(mut w.c.chunked, mut w.parked[slot].chunked)
-    std.mem.swap(mut w.c.fields, mut w.parked[slot].fields)
-    w.c.base = 0
-    w.c.end = w.parked[slot].end
-    w.c.body_from = w.parked[slot].body_from
-    w.c.body_to = w.parked[slot].body_to
-    w.c.head = w.parked[slot].head
-    w.c.route = w.parked[slot].route
-    w.c.params = w.parked[slot].params
-    w.c.param_count = w.parked[slot].param_count
-    w.c.code = w.parked[slot].code
-    w.c.close = w.parked[slot].close
-    w.c.squeeze = w.parked[slot].squeeze
-    w.c.encoded = w.parked[slot].encoded
-    // Nothing is left of the chain.
-    w.c.step = w.c.stop
-    let then: fn(mut Ctx<S>) = w.parked[slot].then
-    w.parked_free.push(slot.to_u32())
-    then(mut w.c)
+    go_on(mut w.c, move p, then)
     if w.c.then is .Some(_) {
         std.mem.swap(mut w.c.rx, mut w.conns[id].held)
         park(mut w, id)
-        return false
+        return !w.c.out.is_empty()
     }
-    write_response(mut w.c)
     let left: u64 = w.conns[id].have - w.c.end
     if left > 0 { w.c.rx.copy_within(0, w.c.end, left) }
     std.mem.swap(mut w.c.rx, mut w.conns[id].held)
@@ -142,15 +259,117 @@ priv fn resume<S>(mut w: Worker<S>, id: u64) -> bool needs { Native } {
     true
 }
 
+/// Goes on with the streams of `id` whose wait is over. The connection is not sending.
+priv fn resume_streams<S>(mut w: Worker<S>, id: u64) needs { Native } {
+    let at: u32 = w.conns[id].due_streams
+    w.conns[id].due_streams = 0
+    let h2: u64 = (w.conns[id].h2 - 1).to_u64()
+    std.mem.swap(mut w.c.h2, mut w.h2s[h2])
+    w.c.h2_on = true
+    while at != 0 {
+        let slot: u64 = (at - 1).to_u64()
+        at = w.parked[slot].next
+        w.parked[slot].next = 0
+        let stream: u32 = w.parked[slot].stream
+        let place: u64 = h2_stream_of(w.c.h2, stream)
+        if place >= MAX_STREAMS {
+            // The client has taken the request back.
+            let _ = unfile(mut w, slot)
+            w.conns[id].streams -= 1
+            continue
+        }
+        if w.c.h2.streams[place].answer.len() - w.c.h2.streams[place].at > STREAM_AHEAD {
+            if w.parked[slot].stuck == 0 { w.parked[slot].stuck = w.us }
+            if w.us - w.parked[slot].stuck < STREAM_PATIENCE_US {
+                timer_push(mut w.timers, Timer { at: w.us + STREAM_RETRY_US, slot: slot.to_u32(), serial: w.parked[slot].serial })
+                continue
+            }
+            let _ = unfile(mut w, slot)
+            w.conns[id].streams -= 1
+            h2_rst(mut w.c.out, stream, INTERNAL_ERROR)
+            h2_drop_stream(mut w.c.h2, stream)
+            continue
+        }
+        let next: fn(mut Ctx<S>) = w.thens[slot]
+        let p: Parked = unfile(mut w, slot)
+        w.conns[id].streams -= 1
+        let wire: std.bytes.Bytes = std.mem.replace(mut p.wire, std.bytes.Bytes.new())
+        std.mem.swap(mut w.c.rx, mut wire)
+        go_on(mut w.c, move p, next)
+        std.mem.swap(mut w.c.rx, mut wire)
+        if w.c.then is .Some(then) {
+            let again: Parked = lift(mut w.c)
+            w.c.wait_thens.push(then)
+            again.wire = move wire
+            w.c.waits.push(move again)
+        }
+        w.c.h2_stream = 0
+    }
+    w.c.h2_on = false
+    std.mem.swap(mut w.c.h2, mut w.h2s[h2])
+    w.conns[id].since = w.now
+    park_streams(mut w, id)
+}
+
+/// How long a stream may hold what its client does not take.
+priv const STREAM_PATIENCE_US: i64 = 30_000_000
+
+/// The wait of the request in `slot` is over: it goes on now, or once the connection has sent what it
+/// is sending.
+priv fn ready_parked<S>(mut w: Worker<S>, slot: u32) needs { Native } {
+    let at: u64 = slot.to_u64()
+    let id: u64 = w.parked[at].conn.to_u64()
+    if w.conns[id].fd < 0 || w.conns[id].serial != w.parked[at].owner { let _ = unfile(mut w, at); return }
+    let busy: bool = w.conns[id].sending || !w.conns[id].tx.is_empty()
+    if w.parked[at].stream == 0 {
+        // Responses to earlier requests on the connection go first.
+        if busy { w.conns[id].due = true } else { wake(mut w, id) }
+        return
+    }
+    w.parked[at].next = w.conns[id].due_streams
+    w.conns[id].due_streams = slot + 1
+    if !busy { wake_streams(mut w, id) }
+}
+
 /// Continues every request whose time has come.
 priv fn run_timers<S>(mut w: Worker<S>) needs { Native } {
     while !w.timers.is_empty() && w.timers[0].at <= w.us {
-        let slot: u32 = timer_pop(mut w.timers).slot
-        let conn: u32 = w.parked[slot.to_u64()].conn
-        if conn == NO_CONN { w.parked_free.push(slot); continue }
-        let id: u64 = conn.to_u64()
-        // Responses to earlier requests on the connection go first.
-        if w.conns[id].sending || !w.conns[id].tx.is_empty() { w.conns[id].due = true } else { wake(mut w, id) }
+        let t: Timer = timer_pop(mut w.timers)
+        let slot: u64 = t.slot.to_u64()
+        if w.parked[slot].serial != t.serial || !w.parked[slot].live { continue }
+        if w.parked[slot].call != 0 {
+            Native.call_free(w.parked[slot].call)
+            w.parked[slot].call = 0
+            w.parked[slot].reply = failed("timed out")
+        }
+        ready_parked(mut w, t.slot)
+    }
+}
+
+/// Continues every request whose answer has come.
+priv fn run_side<S>(mut w: Worker<S>) needs { Native } {
+    let over: Vec<u64> = Vec.filled(64, 0)
+    loop {
+        let n: u64 = Native.side_run(mut over).to_u64()
+        for i in 0..n {
+            let slot: u64 = over[i] >> 32
+            if w.parked[slot].serial.to_u64() != over[i] & 0xffff_ffff || w.parked[slot].call == 0 { continue }
+            let call: u64 = w.parked[slot].call
+            let r: Reply = no_reply()
+            r.status = Native.call_status(call).to_u16()
+            let why: Vec<u8> = Vec.filled(Native.call_size(call, 0), 0)
+            Native.call_copy(call, 0, mut why)
+            r.error = std.text.from_utf8_lossy(why)
+            r.head.resize(Native.call_size(call, 1), 0)
+            Native.call_copy(call, 1, mut r.head.slice_mut(0, r.head.len()))
+            r.body.resize(Native.call_size(call, 2), 0)
+            Native.call_copy(call, 2, mut r.body.slice_mut(0, r.body.len()))
+            Native.call_free(call)
+            w.parked[slot].call = 0
+            w.parked[slot].reply = move r
+            ready_parked(mut w, slot.to_u32())
+        }
+        if n < 64 { return }
     }
 }
 

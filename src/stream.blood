@@ -1,0 +1,102 @@
+/// Responses sent piece by piece, for bodies that are long, slow or without an end, such as
+/// server-sent events.
+namespace akhal
+
+@derive(Copy, Eq)
+priv enum Flow {
+    /// The response is sent whole.
+    Whole,
+    /// `stream` was called, and nothing is sent yet.
+    Asked,
+    /// The head is sent.
+    Open,
+}
+
+/// Begins a response whose body follows piece by piece. `write` adds to it, and what a handler has
+/// written is sent when it returns. A handler that ends with `after`, `fetch` or `task` goes on with
+/// the body in the next one; the body ends with the first handler that does not.
+///
+/// A continuation runs once the client has taken what was written before, so a slow client slows its
+/// own stream and nothing piles up here. A client that has gone ends it.
+///
+/// Headers and status have to be set before the first wait. The body is not compressed.
+pub fn Ctx.stream<S>(mut c: Ctx<S>, status: u16, kind: str) {
+    if c.flow is .Open { return }
+    c.bytes(status, kind, "")
+    c.flow = .Asked
+}
+
+/// Adds `piece` to a body begun with `stream`.
+pub fn Ctx.write<S>(mut c: Ctx<S>, piece: [u8]) { if !(c.flow is .Whole) { c.out_body.push_bytes(piece) } }
+
+/// Adds one server-sent event to a body begun with `c.stream(200, "text/event-stream")`. `event` may be
+/// empty, for a plain message; `data` may have several lines.
+pub fn Ctx.event<S>(mut c: Ctx<S>, event: str, data: str) {
+    if c.flow is .Whole { return }
+    if !event.is_empty() {
+        c.out_body.push_str("event: ")
+        // A line's end here would begin a field of its own.
+        let name: [u8] = event
+        for b in name { if b != '\r' && b != '\n' { c.out_body.push_byte(b) } }
+        c.out_body.push_byte('\n')
+    }
+    let text: [u8] = data
+    let at: u64 = 0
+    loop {
+        let end: u64 = at
+        while end < text.len && text[end] != '\n' && text[end] != '\r' { end += 1 }
+        c.out_body.push_str("data: ")
+        c.out_body.push_bytes(text[at..end])
+        c.out_body.push_byte('\n')
+        if end >= text.len { break }
+        at = if text[end] == '\r' && end + 1 < text.len && text[end + 1] == '\n' { end + 2 } else { end + 1 }
+    }
+    c.out_body.push_byte('\n')
+}
+
+/// Sends what the handler has written of a streamed body, with the head if that is still to come and
+/// the end if nothing more is.
+priv fn write_part<S>(mut c: Ctx<S>) needs { Native } {
+    let first: bool = c.flow is .Asked
+    let bare: bool = c.head.method is .Head || c.code == 204 || c.code == 304
+    // Nothing of the body goes out, so there is nothing to wait for either.
+    if bare { c.then = .None; c.out_body.clear() }
+    if c.h2_stream != 0 { h2_part(mut c, c.h2_stream, first); return }
+    let chunked: bool = c.head.minor != 0
+    if first {
+        c.flow = .Open
+        // Only the connection's end can tell an HTTP/1.0 client where the body ends.
+        if !chunked { c.close = true }
+        push_status(mut c)
+        c.out.push_bytes(c.date)
+        if !c.kind.is_empty() {
+            c.out.push_str("Content-Type: ")
+            c.out.push_str(c.kind)
+            c.out.push_str("\r\n")
+        }
+        if chunked && c.code != 204 && c.code != 304 { c.out.push_str("Transfer-Encoding: chunked\r\n") }
+        c.out.push_bytes(c.fields)
+        if c.close { c.out.push_str("Connection: close\r\n") }
+        c.out.push_str("\r\n")
+    }
+    if bare { return }
+    let n: u64 = c.out_body.len()
+    if n > 0 {
+        if chunked { push_hex(mut c.out, n); c.out.push_str("\r\n") }
+        c.out.push_bytes(c.out_body)
+        if chunked { c.out.push_str("\r\n") }
+        c.out_body.clear()
+    }
+    if chunked && c.then is .None { c.out.push_str("0\r\n\r\n") }
+}
+
+priv fn push_hex(mut out: std.bytes.Bytes, n: u64) {
+    let shift: u64 = 60
+    let begun: bool = false
+    loop {
+        let d: u8 = ((n >> shift) & 15).to_u8()
+        if d != 0 || begun || shift == 0 { begun = true; out.push_byte(if d < 10 { '0' + d } else { 'a' + d - 10 }) }
+        if shift == 0 { break }
+        shift -= 4
+    }
+}

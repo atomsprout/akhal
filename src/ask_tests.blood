@@ -1,0 +1,90 @@
+// Streams, requests to others and tasks, as `exchange` sees them. tests/server_test.py has the sockets.
+namespace akhal
+
+priv fn ticks(mut c: Ctx<u64>) {
+    if c.kept().is_empty() { c.stream(200, "text/event-stream") }
+    c.event("tick", "one\ntwo ${c.kept()}")
+    c.keep("${c.kept()}.")
+    if c.kept().len() < 3 { c.again(1000) }
+}
+priv fn ask_two(mut c: Ctx<u64>) {
+    c.set("X-Early", "1")
+    c.fetch(Fetch { url: "http://a/one" }, ask_more)
+}
+priv fn ask_more(mut c: Ctx<u64>) {
+    c.keep("${c.reply_status()} ${std.text.from_utf8_lossy(c.reply_body())}")
+    c.task("two", "", ask_done)
+}
+priv fn ask_done(mut c: Ctx<u64>) {
+    let text: str = "${c.kept()} | ${c.reply_status()} ${c.reply_error()} | ${c.param("id") ?? "?"}"
+    c.text(200, text)
+}
+priv fn forgetful(mut c: Ctx<u64>) { let k: str = "[${c.kept()}${c.reply_status()}]"; c.text(200, k) }
+priv fn waiting() -> Ctx<u64> fails { http.RouteConflict } {
+    let r: Routes<u64> = routes()
+    r.get("/ticks", ticks)
+    r.get("/ask/{id}", ask_two)
+    r.get("/forget", forgetful)
+    build(0, r)?
+}
+
+priv fn asks(target: str) -> str { "GET $target HTTP/1.1\r\nHost: a\r\n\r\n" }
+
+test "a stream is one chunk for each turn, and an end" {
+    provide { Native } {
+        let c: Ctx<u64> = waiting()?
+        let got: str = c.exchange(asks("/ticks"))
+        assert got.contains("Transfer-Encoding: chunked\r\n") && !got.contains("Content-Length")
+        assert got.contains("\r\n\r\n22\r\nevent: tick\ndata: one\ndata: two \n\n\r\n23\r\nevent: tick\ndata: one\ndata: two .\n\n\r\n")
+        assert got.ends_with("\n\n\r\n0\r\n\r\n")
+    }
+}
+
+test "answers from others come from stubs, in order" {
+    provide { Native } {
+        let c: Ctx<u64> = waiting()?
+        c.stub_reply(404, "gone")
+        c.stub_reply(0, "too slow")
+        let got: str = c.exchange("${asks("/ask/7")}${asks("/forget")}")
+        assert got.contains("X-Early: 1\r\n")
+        assert got.contains("404 gone | 0 too slow | 7")
+        // What one request kept and was answered is not the next one's.
+        assert got.ends_with("[0]")
+        assert c.exchange(asks("/ask/8")).contains("0 no stub_reply left for this request | 8")
+    }
+}
+
+priv fn wire_to(f: Fetch) -> str {
+    match outgoing(f) {
+        .Http { host, port, tls, wire, .. } => "$host $port $tls ${std.text.from_utf8_lossy(wire)}",
+        _ => "",
+    }
+}
+
+test "a request to another server is written as it was meant" {
+    assert wire_to(Fetch { url: "http://a.b/c?d=e#f" }) == "a.b 80 false GET /c?d=e HTTP/1.1\r\nHost: a.b\r\n\r\n"
+    assert wire_to(Fetch { url: "https://a.b?q" }).starts_with("a.b 443 true GET /?q HTTP/1.1\r\nHost: a.b\r\n")
+    assert wire_to(Fetch { url: "http://[::1]:8080" }).starts_with("::1 8080 false GET / HTTP/1.1\r\nHost: [::1]:8080\r\n")
+    let sent: str = wire_to(Fetch {
+        url: "http://a/", method: .Post, body: [104, 105],
+        headers: [("X-A", "1"), ("X-B", "2\r\nX-C: 3"), ("Bad Name", "4"), ("content-length", "9"), ("Host", "b")],
+    })
+    assert sent == "a 80 false POST / HTTP/1.1\r\nHost: a\r\nX-A: 1\r\nContent-Length: 2\r\n\r\nhi"
+    for bad in ["", "a", "/a", "ftp://a", "http://", "http:///x", "http://a:0/", "http://a:x/", "http://a:70000/", "http://u@a/", "http://a/b c", "http://a/\r\nX: 1"] {
+        assert wire_to(Fetch { url: bad.clone() }).starts_with(" 0 ")
+    }
+}
+
+test "random bytes do not repeat, whatever is asked for" {
+    provide { Native } {
+        let c: Ctx<u64> = waiting()?
+        let _ = c.exchange(asks("/forget"))
+        let long: Vec<u8> = c.random(10_000)
+        assert long.len() == 10_000 && c.random(0).is_empty() && c.random(33).len() == 33
+        let seen: Set<str> = Set.new()
+        for i in 0..312 { seen.insert(std.enc.hex_str(long[i * 32..i * 32 + 32])) }
+        for _ in 0..100 { seen.insert(std.enc.hex_str(c.random(32))) }
+        assert seen.len() == 412
+        assert c.now() > 1_700_000_000
+    }
+}

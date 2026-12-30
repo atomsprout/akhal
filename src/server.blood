@@ -38,6 +38,9 @@ pub struct Options {
     /// own, and what the kernel holds to send for it. A client that asks a server to hold bytes for
     /// it and never takes them is not making a request.
     pub max_held: u64 = MAX_HELD,
+    /// Processes that run the tasks handlers give to `Ctx.task`, one at a time each. 0, the default,
+    /// is for applications that have no `Tasks`; see `serve_with_tasks`.
+    pub helpers: u64 = 0,
 }
 
 /// What one worker may be holding -- its own memory, and the bytes the kernel keeps for the
@@ -77,6 +80,8 @@ priv const FIRST_CONN: u32 = MAX_DOORS
 /// Reads one connection gets before the others have their turn.
 priv const TURNS: u64 = 16
 priv const EPOLL_BATCH: u64 = 512
+/// The token of what the worker waits for beside its clients.
+priv const SIDE: u32 = 0x7fff_fffe
 
 priv struct Conn {
     fd: i32 = -1,
@@ -108,6 +113,11 @@ priv struct Conn {
     /// earlier responses are not sent yet.
     parked: u32 = 0,
     due: bool = false,
+    /// A number no other connection of this worker has, the streams of this one that wait, and the
+    /// first of those whose wait is over, as its place in `Worker.parked` plus one.
+    serial: u64 = 0,
+    streams: u32 = 0,
+    due_streams: u32 = 0,
     // The rest is for connections on io_uring.
     on_ring: bool = false,
     receiving: bool = false,
@@ -140,8 +150,12 @@ priv struct Worker<S> {
     /// Connections that used up their turns with input left.
     again: Vec<u32>,
     /// Requests waiting for a timer.
-    parked: Vec<Parked<S>>,
+    parked: Vec<Parked>,
+    /// What each of `parked` goes on with.
+    thens: Vec<fn(mut Ctx<S>)>,
     parked_free: Vec<u32>,
+    /// The last `Conn.serial` given.
+    serials: u64 = 0,
     timers: Vec<Timer>,
     /// Milliseconds for timeouts and microseconds for timers, both read after each wait.
     us: i64,
@@ -216,6 +230,8 @@ priv fn free_h2<S>(mut w: Worker<S>, id: u64) {
 /// Puts a connection in a free slot.
 priv fn place<S>(mut w: Worker<S>, move conn: Conn) -> u64 {
     let id: u64 = ((try w.free.pop()).ok() ?? w.conns.len().to_u32()).to_u64()
+    w.serials += 1
+    conn.serial = w.serials
     if id == w.conns.len() { w.conns.push(move conn) } else { w.conns[id] = move conn }
     id
 }
@@ -317,6 +333,7 @@ priv fn digest<S>(mut w: Worker<S>, id: u64, have: u64, own: bool) needs { Nativ
     }
     w.conns[id].have = left
     if fed.after is .Parked { park(mut w, id) }
+    park_streams(mut w, id)
 }
 
 /// Reads, answers and sends until the socket has nothing more or takes nothing more. Events are
@@ -327,6 +344,10 @@ priv fn Worker.ready<S>(mut w: Worker<S>, id: u64) needs { Native } {
         // Input waits in the socket until the request is answered.
         if w.conns[id].due { wake(mut w, id) }
         return
+    }
+    if w.conns[id].due_streams != 0 {
+        resume_streams(mut w, id)
+        if !w.flush(id) { return }
     }
     for _turn in 0..TURNS {
         // An idle connection owns no buffer: it reads into the worker's.
@@ -363,11 +384,20 @@ priv fn wake<S>(mut w: Worker<S>, id: u64) needs { Native } {
     if w.conns[id].on_ring { ring_flush(mut w, id) } else if w.flush(id) { w.ready(id) }
 }
 
+/// Goes on with the streams of a connection whose waits are over.
+priv fn wake_streams<S>(mut w: Worker<S>, id: u64) needs { Native } {
+    resume_streams(mut w, id)
+    if w.conns[id].on_ring { ring_flush(mut w, id) } else { let _ = w.flush(id) }
+}
+
 /// Closes connections that have waited too long, for a request, for the rest of one, or for the
 /// peer to read.
 priv fn Worker.sweep<S>(mut w: Worker<S>, idle_ms: i64, request_ms: i64) needs { Native } {
     for id in 0..w.conns.len() {
-        if w.conns[id].fd < 0 || w.conns[id].parked != 0 { continue }
+        if w.conns[id].fd < 0 { continue }
+        // A request that waits is no sign of a client that has gone, unless it is not taking what
+        // it was sent.
+        if (w.conns[id].parked != 0 || w.conns[id].streams != 0) && w.conns[id].tx.is_empty() { continue }
         let limit: i64 = if w.conns[id].have > 0 || !w.conns[id].tx.is_empty() { request_ms } else { idle_ms }
         if w.now - w.conns[id].since > limit { w.drop_conn(id, false) }
     }
@@ -443,6 +473,8 @@ priv fn tick<S>(mut w: Worker<S>, o: Options) needs { Native } {
     if wall == w.second { return }
     w.second = wall
     w.c.date = date_line(wall)
+    w.c.unix = wall
+    Native.side_tick()
     w.sweep(o.idle_ms.to_i64(), o.request_ms.to_i64())
     w.shed(o.max_held)
     if !w.accepting {
@@ -463,6 +495,7 @@ priv fn poll_epoll<S>(mut w: Worker<S>, timeout_us: i64, o: Options, mut events:
     run_timers(mut w)
     for i in 0..std.num.max(n, 0).to_u64() {
         let token: u32 = events[i] & 0x7fff_ffff
+        if token == SIDE { run_side(mut w); continue }
         if token >= FIRST_CONN {
             let id: u64 = (token - FIRST_CONN).to_u64()
             // Closed earlier in this batch.
@@ -495,9 +528,12 @@ priv fn work<S>(move c: Ctx<S>, move on: Vec<Door>, o: Options) needs { Native }
     let ring: u64 = if o.engine == .Auto { Native.ring_new() } else { 0 }
     let ep: i32 = if ring == 0 { Native.epoll_new() } else { -1 }
     if ring == 0 && ep < 0 { return }
+    let side: i32 = Native.side_new()
+    if side < 0 { return }
+    if ring == 0 { let _ = Native.epoll_add(ep, side, SIDE, false) } else { Native.ring_watch(ring, side) }
     let w: Worker<S> = Worker {
         c, ep, on, conns: [], free: [], again: [],
-        parked: [], parked_free: [], timers: [], us: Native.now_us(), now: Native.now_us() / 1000, second: 0, max_body: o.max_body,
+        parked: [], thens: [], parked_free: [], timers: [], us: Native.now_us(), now: Native.now_us() / 1000, second: 0, max_body: o.max_body,
         accepting: true, ring, spare: [], h2s: [], h2_free: [], msgs: [], msg_free: [],
     }
     w.c.rx = std.bytes.Bytes.zeroed(RECV_BYTES)
@@ -547,8 +583,14 @@ priv fn listener(host: str, port: u16, backlog: i32) -> i32 needs { Native, std.
 }
 
 /// Serves `routes` until the process gets SIGTERM or SIGINT. Every worker starts with its own copy
-/// of `state`.
+/// of `state`. Blocks until then, and fails when it cannot start.
 pub fn serve<S>(move state: S, r: Routes<S>, o: Options = Options {}) needs { Native, std.sys.Net } fails { ServeError } {
+    provide { Tasks.None } { serve_with_tasks(move state, r, o)? }
+}
+
+/// Serves as `serve` does, with `Options.helpers` processes that run the application's `Tasks`.
+/// `main` provides its layer beside `akhal.Native`.
+pub fn serve_with_tasks<S>(move state: S, r: Routes<S>, o: Options = Options {}) needs { Native, std.sys.Net, Tasks } fails { ServeError } {
     let c: Ctx<S> = try { build(move state, r)? } catch { e => fail .Route(e) }
     c.inflate_cap = o.inflate_body
     Native.supervise_begin()
@@ -585,7 +627,15 @@ pub fn serve<S>(move state: S, r: Routes<S>, o: Options = Options {}) needs { Na
         on.push(move doors)
     }
     let pin: bool = count == Native.cpus().to_u64()
-    let pids: Vec<i32> = Vec.filled(count, 0)
+    if o.helpers > 0 && !Native.helpers_listen() { fail .System }
+    // The workers come first in `pids`, and the helpers after them.
+    let pids: Vec<i32> = Vec.filled(count + o.helpers, 0)
+    for i in count..count + o.helpers {
+        let pid: i32 = Native.fork(-1)
+        if pid == 0 { help(); Native.exit(0); return }
+        if pid < 0 { fail .System }
+        pids[i] = pid
+    }
     for i in 0..count {
         let pid: i32 = Native.fork(if pin { i.to_i32() } else { -1 })
         if pid == 0 { work(move c, std.mem.take(mut on[i]), o); Native.exit(0); return }
@@ -595,11 +645,12 @@ pub fn serve<S>(move state: S, r: Routes<S>, o: Options = Options {}) needs { Na
     while !Native.stopping() {
         let gone: i32 = Native.wait_child()
         if gone <= 0 { continue }
-        for i in 0..count {
+        for i in 0..pids.len() {
             if pids[i] != gone || Native.stopping() { continue }
             // A worker that cannot start must not take the machine with it.
             Native.sleep_ms(100)
-            let pid: i32 = Native.fork(if pin { i.to_i32() } else { -1 })
+            let pid: i32 = Native.fork(if pin && i < count { i.to_i32() } else { -1 })
+            if pid == 0 && i >= count { help(); Native.exit(0); return }
             if pid == 0 { work(move c, on[i].clone(), o); Native.exit(0); return }
             pids[i] = pid
         }
