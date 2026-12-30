@@ -17,8 +17,10 @@ priv fn field_table() -> FieldTable { FieldTable { names: [], values: [], bytes:
 
 @derive(Show)
 priv enum Hpacked {
-    /// The field block does not follow RFC 7541.
+    /// The field block does not follow RFC 7541, which the connection cannot go on from.
     Bad,
+    /// The block decoded, but the request it describes is not one: the stream alone is refused.
+    Malformed,
 }
 
 /// Reads an integer of a prefix of `bits`, which `at` points at; `at` ends past it.

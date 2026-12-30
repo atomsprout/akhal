@@ -31,8 +31,17 @@ def setUpModule():
         f.write(open(t + "/static/reset.css", "rb").read())
     subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=localhost", "-days", "2",
                     "-out", t + "/c.pem", "-keyout", t + "/k.pem"], check=True, capture_output=True)
+    # The TLS section's own pair, which that listener reads again at every handshake.
+    os.mkdir(t + "/certs-tls")
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=rotate",
+                    "-days", "2", "-out", t + "/certs-tls/c.pem", "-keyout", t + "/certs-tls/k.pem"],
+                   check=True, capture_output=True)
     proc = subprocess.Popen([BIN], env={**os.environ, "DATASET": t + "/d.json", "TLS_CERT": t + "/c.pem", "TLS_KEY": t + "/k.pem",
-                                            "STATIC": t + "/static"})
+                                            "STATIC": t + "/static",
+                                            "TLS_ROTATE_CERT": t + "/certs-tls/c.pem",
+                                            "TLS_ROTATE_KEY": t + "/certs-tls/k.pem"})
+    global certs_tls
+    certs_tls = t + "/certs-tls"
     time.sleep(0.6)
 
 
@@ -292,6 +301,31 @@ class Entry(unittest.TestCase):
                 self.assertIn(b"grpc-status: 0", body)
                 # 107 + 538 = 645, as a varint of field 1.
                 self.assertEqual(body[:8], b"\x00\x00\x00\x00\x03\x08\x85\x05")
+
+    def test_the_rotating_listener_follows_its_files(self):
+        """The TLS section replaces the pair under the server; :9000 serves the new one."""
+        def subject():
+            out = subprocess.run(["openssl", "s_client", "-connect", "127.0.0.1:9000",
+                                  "-servername", "localhost"],
+                                 input=b"", capture_output=True, timeout=30)
+            sub = subprocess.run(["openssl", "x509", "-noout", "-subject"],
+                                 input=out.stdout, capture_output=True, timeout=30)
+            return sub.stdout.decode().strip()
+
+        self.assertIn("rotate", subject())
+        subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+                        "-subj", "/CN=renewed", "-days", "2",
+                        "-out", certs_tls + "/new.crt", "-keyout", certs_tls + "/new.key"],
+                       check=True, capture_output=True)
+        os.replace(certs_tls + "/new.crt", certs_tls + "/c.pem")
+        os.replace(certs_tls + "/new.key", certs_tls + "/k.pem")
+        self.assertIn("renewed", subject())
+        # Every request across the swap is answered.
+        for _ in range(10):
+            out = subprocess.run(["curl", "-sk", "-o", "/dev/null", "-w", "%{http_code}",
+                                  "https://127.0.0.1:9000/baseline11?a=13&b=42"],
+                                 capture_output=True, timeout=30)
+            self.assertEqual(out.stdout, b"200")
 
     def test_tls_offers_http11(self):
         ctx = ssl._create_unverified_context()

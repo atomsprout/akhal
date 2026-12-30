@@ -169,7 +169,7 @@ test "a body comes in DATA frames and the window is given back" {
     }
 }
 
-test "a ping is answered and a field the client may not send is refused" {
+test "a ping is answered and a field the client may not send ends its stream" {
     provide { Native } {
         let c: Ctx<u64> = h2_app()?
         let wire: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -188,8 +188,11 @@ test "a ping is answered and a field the client may not send is refused" {
         let h: std.bytes.Bytes = a_frame(H2_HEADERS, END_HEADERS | END_STREAM, 1, block.view_range(0, block.len()))
         bad.push_bytes(h.view_range(0, h.len()))
         let answer: std.bytes.Bytes = on_h2(mut d, bad.view_range(0, bad.len()))
-        let kinds: Vec<Vec<u64>> = frames_of(answer.view_range(0, answer.len()))
-        assert kinds[kinds.len() - 1][0] == H2_GOAWAY.to_u64()
+        // The field makes that one request no request; the connection goes on.
+        let bytes: [u8] = answer.view_range(0, answer.len())
+        let span: Vec<u64> = load_at(bytes, H2_RST.to_u64())
+        assert span[1] == span[0] + 4
+        assert read_u32(bytes, span[0]) == PROTOCOL_ERROR
     }
 }
 
