@@ -184,6 +184,29 @@ handler reads the call's message and writes its answer by field number, so no ha
 protobuf bytes. Akhal carries the framing, `application/grpc`, and the trailers that end the
 stream, which HTTP/2 learned to send for it. Both profiles pass validation.
 
+### 0.1.4: bodies that are read, not only carried
+
+No profile, and six of HttpArena's resilience attacks: all of them send a body to `POST /parse`, a
+route that reads what it is given rather than echoing it, and an entry without one is not measured
+on them. The entries at the top of that board answer it, which is why their score reads 43 of 43
+where ours reads 33 of 37.
+
+What the route is asked to survive, and so what Akhal has to bring, each with the cap that makes it
+safe rather than the feature that makes it dangerous:
+
+| Attack | The body | What answers it |
+|---|---|---|
+| decompression-bomb | `Content-Encoding: gzip`, a few megabytes that inflate to gigabytes | inflating with a cap on the inflated size, not on the compressed one |
+| decomp-codec-bypass | the same under `deflate` | every codec capped, not only the one that was thought of |
+| hashdos | a form of many thousands of keys | a parser whose cost does not grow with collisions, and a cap on the field count |
+| json-nesting-bomb | brackets nested thousands deep | a depth cap, and no recursion that the stack pays for |
+| json-bignum | one numeric literal of thousands of digits | a cap on a number's length, and no arbitrary-precision path to fall into |
+| multipart-flood | tens of thousands of tiny parts | a cap on the part count, and on the whole body |
+
+A body over the cap is answered, not held: 413 and the connection kept. The route is where Akhal
+gains `c.form()`, `c.multipart()` and a request-side `Content-Encoding`, which a framework wants
+whatever a benchmark asks of it.
+
 ### 0.2.0: HTTP/3
 
 Two profiles, baseline and static files over QUIC. Last because QUIC is the most work for the
