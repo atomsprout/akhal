@@ -43,6 +43,9 @@ priv const MAX_STREAMS: u64 = 256
 /// The most one field block may be, across its CONTINUATION frames. A client that sends more is
 /// not describing a request: it is asking the server to hold bytes for it (CVE-2024-27316).
 priv const MAX_BLOCK: u64 = 64 * 1024
+/// The answer bytes one connection's streams may hold, unsent. A client that opens stream after
+/// stream and grants none of them a window is asking the server to hold them (CVE-2019-9517).
+priv const MAX_HELD_H2: u64 = 8 * 1024 * 1024
 
 /// One stream's request, until the whole of it has arrived.
 priv struct Stream {
@@ -164,6 +167,17 @@ priv fn h2_stream_slot(mut h: H2, id: u32) -> u64 {
         trailers: std.bytes.Bytes.new(),
     })
     h.streams.len() - 1
+}
+
+/// The answer bytes a connection's streams are holding, unsent.
+priv fn h2_held(h: H2) -> u64 {
+    let bytes: u64 = 0
+    for i in 0..h.streams.len() {
+        let at: u64 = h.streams[i].at
+        let len: u64 = h.streams[i].answer.len()
+        if len > at { bytes += len - at }
+    }
+    bytes
 }
 
 /// The stream `id`, if it is one in flight.
@@ -749,6 +763,10 @@ priv fn feed_h2<S>(mut c: Ctx<S>, have: u64, max_body: u64) -> Fed needs { Nativ
             h2_goaway(mut c.out, c.h2.last, PROTOCOL_ERROR)
             return Fed { used: have, after: .Close }
         }
+    }
+    if h2_held(c.h2) > MAX_HELD_H2 {
+        h2_goaway(mut c.out, c.h2.last, ENHANCE_YOUR_CALM)
+        return Fed { used: have, after: .Close }
     }
     Fed { used: at, after: .More }
 }

@@ -31,7 +31,16 @@ pub struct Options {
     /// How long a connection may sit without a request, and how long one request may take to arrive.
     pub idle_ms: u64 = 75_000,
     pub request_ms: u64 = 30_000,
+    /// The bytes one worker may hold for its clients at once: requests still arriving, WebSocket
+    /// messages still being sent, answers a client is not reading. Past it the connections holding
+    /// more than their share are closed, because a client that asks a server to hold bytes for it
+    /// and never takes them is not making a request.
+    pub max_held: u64 = MAX_HELD,
 }
+
+/// The bytes one worker holds for its clients before it begins closing the connections that hold
+/// the most: a quarter of a gigabyte.
+pub const MAX_HELD: u64 = 268_435_456
 
 /// A port beside `Options.port`. `tls` seals it, and `h2` offers HTTP/2 in the handshake of a
 /// sealed one, beside HTTP/1.1; the client picks.
@@ -356,6 +365,41 @@ priv fn Worker.sweep<S>(mut w: Worker<S>, idle_ms: i64, request_ms: i64) needs {
     }
 }
 
+/// What the worker is holding for one connection: the request that has not finished arriving, the
+/// WebSocket message that has not finished, the answers of its streams, and what the socket has
+/// not taken.
+priv fn Worker.held_by<S>(w: Worker<S>, id: u64) -> u64 {
+    let bytes: u64 = w.conns[id].have + w.conns[id].held.len() + w.conns[id].later.len()
+    let tx: u64 = w.conns[id].tx.len()
+    let sent: u64 = w.conns[id].sent
+    let out: u64 = if tx > sent { tx - sent } else { 0 }
+    let msg: u32 = w.conns[id].msg
+    let joined: u64 = if msg != 0 { w.msgs[(msg - 1).to_u64()].len() } else { 0 }
+    let h2: u32 = w.conns[id].h2
+    let answers: u64 = if h2 != 0 { h2_held(w.h2s[(h2 - 1).to_u64()]) } else { 0 }
+    bytes + out + joined + answers
+}
+
+/// Closes the connections holding more than their share of `budget`, once the worker is over it.
+/// One pass a second is enough: a connection that keeps asking is closed on the next one.
+priv fn Worker.shed<S>(mut w: Worker<S>, budget: u64) needs { Native } {
+    let total: u64 = 0
+    let holders: u64 = 0
+    for id in 0..w.conns.len() {
+        if w.conns[id].fd < 0 { continue }
+        let held: u64 = w.held_by(id)
+        if held == 0 { continue }
+        total += held
+        holders += 1
+    }
+    if total <= budget || holders == 0 { return }
+    let share: u64 = std.num.max(total / holders, 16 * 1024)
+    for id in 0..w.conns.len() {
+        if w.conns[id].fd < 0 || w.conns[id].parked != 0 { continue }
+        if w.held_by(id) > share { w.drop_conn(id, false) }
+    }
+}
+
 /// Keeps the clock, and once a second the `Date` line and the timeouts.
 priv fn tick<S>(mut w: Worker<S>, o: Options) needs { Native } {
     w.us = Native.now_us()
@@ -365,6 +409,7 @@ priv fn tick<S>(mut w: Worker<S>, o: Options) needs { Native } {
     w.second = wall
     w.c.date = date_line(wall)
     w.sweep(o.idle_ms.to_i64(), o.request_ms.to_i64())
+    w.shed(o.max_held)
     if !w.accepting {
         w.accepting = true
         w.epoll_listen()
