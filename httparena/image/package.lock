@@ -4,8 +4,8 @@ Lock {
       name: "akhal"
       url: "https://github.com/atomsprout/akhal.git"
       version: "0.2.0"
-      commit: "8aa5b6c9b07f406ab75d2b3243dd154d2d52a374"
-      hash: "blake3:fe6df4f714f5970b64f2b485f7200a42f0fdaaf90e91c7e69fb4da6b365e802b"
+      commit: "33d0df0262fc77517d7bc9cfd9f5dd04f7fbd4f0"
+      hash: "blake3:0bb0b2b27391ffdfdbe71d35b4bc33d16f255b8d95dc4cbaf097b7bcdb83c0f1"
       deps: ["http"]
       caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
       allow_ffi: true

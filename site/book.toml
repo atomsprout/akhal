@@ -1,5 +1,6 @@
 # The project's site at https://akhal.dev, published to GitHub Pages by .github/workflows/pages.yml.
-# Its pages are the repository's own Markdown, copied into site/src by site/build.sh, which builds it.
+# Its pages are the repository's own Markdown, copied into site/src by site/build.sh, which builds
+# it.
 [book]
 title = "Akhal"
 description = "An Express-style HTTP/1.1 framework for Blood, built for speed."
