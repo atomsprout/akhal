@@ -86,6 +86,7 @@ registered after it. Not calling `next` answers the request on the spot.
 | `c.param("id")`, `c.query("q")` | decoded, `Option<str>` |
 | `c.param_i64("id")`, `c.query_i64("n")` | `Option<i64>` |
 | `c.header("accept")` | in any letter case |
+| `c.raw_param("id")`, `c.raw_query_value("q")` | as sent, undecoded bytes |
 | `c.body()` | bytes, with chunked coding removed |
 | `c.json<State, T>()` | the body as `T`, or as a `std.json.Value` |
 | `c.document()` | the body as an `akhal.Document` |
@@ -100,6 +101,7 @@ registered after it. Not calling `next` answers the request on the spot.
 | `c.bytes(200, "image/png", b)` | anything else |
 | `c.set("Name", "value")`, `c.set_status(201)` | headers and status |
 | `c.close_after()` | close the connection afterwards |
+| `c.status()` | the status set so far |
 
 Akhal writes `Date`, `Content-Length`, `Content-Type` and `Connection` itself.
 
@@ -113,6 +115,13 @@ let doc: akhal.Document = try { c.document()? } catch {
 if doc.get(0, "count") is .Some(x) { doc.set_i64(x, (doc.as_i64(x) ?? 0) + 1) }
 c.send_document(200, move doc)
 ```
+
+`doc.kind(x)` says what a value is, `doc.len(x)` how many members an array or object has,
+`doc.at(x, i)` and `doc.key(x, i)` reach the `i`th of them, and `doc.get(x, "k")` an object's member
+by name. `as_i64`, `as_f64`, `as_bool` and `as_str` read a value, `set_i64`, `set_f64`, `set_bool`,
+`set_str` and `set_null` replace one, and `swap(x, i, j)` and `reverse(x, from, to)` reorder an
+array. `Document.new()` and `doc.parse(bytes)?` build one outside a handler, `doc.to_json()` and
+`doc.write(mut out)` write it.
 
 It reads, replaces, swaps and reverses values, but does not add or remove them yet. Its memory
 serves the next request, so it takes about 40% less CPU per request than a `std.json.Value`.
@@ -132,7 +141,14 @@ are the only thing to wait for so far: a call that blocks, blocks its whole work
 requests share belongs in a database.
 
 **Options** and their defaults: `host` 0.0.0.0, `port` 8080, `workers` one per CPU, `max_body`
-1 MiB, `idle_ms` 75,000, `request_ms` 30,000, `backlog` 4096, `engine` `.Auto`.
+1 MiB, `idle_ms` 75,000, `request_ms` 30,000, `backlog` 4096, `engine` `.Auto`. `.Auto` takes
+io_uring where the kernel has it and epoll otherwise; `.Epoll` asks for epoll. `serve` fails with
+an `akhal.ServeError` it cannot start, and `build` with an `http.RouteConflict` when two routes
+match the same requests.
+
+**Limits.** A path takes up to `akhal.MAX_PARAMS` parameters (16), a JSON document
+`akhal.MAX_NESTING` levels (512), and a body `akhal.MAX_BODY` bytes (1 MiB) unless `max_body` says
+otherwise. `akhal.parse_i64(bytes)` reads a whole number the way the `_i64` accessors do.
 
 ## How it works
 
