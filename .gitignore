@@ -5,3 +5,7 @@
 /bench/gin/bench-gin
 /bench/out/
 /site/out/
+/site/src/README.md
+/site/src/LICENSE
+/site/src/docs/
+/site/src/httparena/

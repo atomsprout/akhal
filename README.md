@@ -159,7 +159,7 @@ blood build arena.main -o arena && python3 httparena/test.py ./arena
 `src/` is the framework, `native/` the C it calls, `examples/hello` a small application, `bench/`
 the comparison below, `httparena/` an entry for [HttpArena](https://www.http-arena.com) that
 has not been submitted, and `site/` the project's site, made from this README and the roadmap by
-`mdbook build site`.
+`site/build.sh`, which needs mdBook.
 
 ## Speed
 

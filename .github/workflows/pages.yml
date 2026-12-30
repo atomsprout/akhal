@@ -29,7 +29,7 @@ jobs:
           curl -fsSL -o /tmp/mdbook.tgz "https://github.com/rust-lang/mdBook/releases/download/v$MDBOOK/mdbook-v$MDBOOK-x86_64-unknown-linux-gnu.tar.gz"
           echo "$MDBOOK_SHA256  /tmp/mdbook.tgz" | sha256sum -c -
           tar -xzf /tmp/mdbook.tgz -C /usr/local/bin mdbook
-      - run: mdbook build site
+      - run: site/build.sh
       - uses: actions/upload-pages-artifact@v3
         with:
           path: site/out
