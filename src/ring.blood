@@ -256,6 +256,7 @@ priv fn ring_loop<S>(mut w: Worker<S>, o: Options) needs { Native } {
         if n < 0 { return }
         tick(mut w, o)
         run_timers(mut w)
+        if w.h3 { Native.h3_flush() }
         for i in 0..n.to_u64() {
             let kind: u64 = events[2 * i] >> 32
             let id: u64 = events[2 * i] & 0xffff_ffff

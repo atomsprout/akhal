@@ -28,6 +28,8 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "h3.h"
+
 #define AGAIN (-1)
 #define DEAD (-2)
 #define HEAD_MAX 65536u
@@ -89,6 +91,9 @@ static SSL_CTX *client;
 static struct sockaddr_un helpers;
 static socklen_t helpers_len;
 static int helpers_fd = -1;
+
+static const struct akhal_h3 *h3;
+static bool h3_on;  // this worker has a socket for it
 
 static time_t seconds(void) {
     struct timespec t;
@@ -531,6 +536,11 @@ int32_t akhal_side_run(uint64_t *out, size_t cap) {
     // the clients have their turn.
     for (int i = 0; i < 256 && epoll_wait(ep, &ev, 1, 0) == 1; i++) {
         struct link *l = ev.data.ptr;
+        if (ev.data.ptr == &h3) {
+            // The application answers before more is read, so that what is asked at once is sent at once.
+            h3->ready();
+            break;
+        }
         if (!l) {
             struct lookup *k;
             while (read(bell[0], &k, sizeof k) == (ssize_t)sizeof k) if (k) looked_up(k);
@@ -550,6 +560,7 @@ int32_t akhal_side_run(uint64_t *out, size_t cap) {
 
 // Once a second: closes links nobody has used for a while.
 void akhal_side_tick(void) {
+    if (h3 && h3_on) h3->tick();
     time_t now = seconds();
     for (struct link **p = &idle; *p;) {
         struct link *l = *p;
@@ -619,6 +630,12 @@ static const void *part(struct call *c, int32_t which, size_t *n) {
     const uint8_t *b = c->in + c->head_from, *line = memmem(b, c->head_end - c->head_from, "\r\n", 2);
     *n = (size_t)(c->in + c->head_end - 2 - (line + 2));
     return line + 2;
+}
+
+// Whether it is a task whose helper said that it failed.
+bool akhal_call_failed(uint64_t call) {
+    const struct call *c = (const struct call *)(uintptr_t)call;
+    return c->task && c->status == 500;
 }
 
 uint64_t akhal_call_size(uint64_t call, int32_t which) {
@@ -743,3 +760,31 @@ void akhal_job_done(bool ok, const uint8_t *answer, size_t len) {
     free(job_bytes);
     job_bytes = NULL;
 }
+
+// ---- HTTP/3, where the application has the package for it. Its socket is in the same epoll set.
+
+void akhal_h3_register(const struct akhal_h3 *with, size_t size) { if (size == sizeof *with) h3 = with; }
+
+// 0, or what is wrong: 1 for no package, 2 for the certificate.
+int32_t akhal_h3_load(const char *cert, const char *key) { return !h3 ? 1 : h3->load(cert, key) ? 0 : 2; }
+int32_t akhal_h3_bind(const char *host, uint32_t port) { return h3->bind(host, (uint16_t)port); }
+bool akhal_h3_start(int32_t fd, uint64_t max_body, uint64_t max_held, int64_t request_ms, int64_t idle_ms) {
+    h3_on = h3->start(fd, ep, &h3, max_body, max_held, request_ms, idle_ms);
+    return h3_on;
+}
+
+static uint64_t h3_number;
+// The length of the next request, or 0; `akhal_h3_number` is what to answer it by.
+uint64_t akhal_h3_next(void) {
+    size_t len = 0;
+    h3_number = h3->next(&len);
+    return h3_number ? len : 0;
+}
+uint64_t akhal_h3_number(void) { return h3_number; }
+void akhal_h3_take(uint8_t *out, size_t cap) { (void)cap; h3->take(h3_number, out); }
+void akhal_h3_answer(uint64_t number, uint32_t code, uint8_t *lines, size_t n, const uint8_t *body, size_t len, bool bodiless, bool more) {
+    h3->answer(number, (int)code, lines, n, body, len, bodiless, more);
+}
+void akhal_h3_write(uint64_t number, const uint8_t *body, size_t len, bool more) { h3->write(number, body, len, more); }
+uint64_t akhal_h3_ahead(uint64_t number) { return h3->ahead(number); }
+void akhal_h3_flush(void) { h3->flush(); }

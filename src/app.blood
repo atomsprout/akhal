@@ -161,6 +161,7 @@ pub fn build<S>(move state: S, r: Routes<S>) -> Ctx<S> fails { http.RouteConflic
         h2_stream: 0,
         files: [],
         trailers: std.bytes.Bytes.new(),
+        h3: 0,
     }
 }
 

@@ -1,0 +1,103 @@
+/// HTTP/3 requests, as the package `akhal_h3` hands them over: each whole, and written as the HTTP/1.1
+/// request it stands for. They have no connection here, only a number to answer by.
+namespace akhal
+
+/// Reads the certificate and opens a UDP socket for each worker.
+priv fn h3_open(o: Options, mut udp: Vec<i32>) needs { Native } fails { ServeError } {
+    let wrong: i32 = provide { std.mem.Arena } {
+        try { Native.h3_load(std.ffi.CStr.from_str(o.cert)?, std.ffi.CStr.from_str(o.key)?) } catch { std.Malformed { .. } => 2 }
+    }
+    if wrong == 1 { fail .NoHttp3 }
+    if wrong != 0 { fail .Certificate }
+    for i in 0..udp.len() {
+        udp[i] = provide { std.mem.Arena } {
+            try { Native.h3_bind(std.ffi.CStr.from_str(o.host)?, o.h3_port.to_u32()) } catch { std.Malformed { .. } => -1 }
+        }
+        if udp[i] < 0 { fail .H3Listen }
+    }
+}
+
+/// Answers the requests that are whole.
+priv fn h3_run<S>(mut w: Worker<S>) needs { Native } {
+    loop {
+        let len: u64 = Native.h3_next()
+        if len == 0 { return }
+        let number: u64 = Native.h3_number()
+        // The worker's receive buffer may hold nothing between connections, and is lent out here.
+        if w.c.rx.len() < len { w.c.rx.resize(len, 0) }
+        Native.h3_take(mut w.c.rx.slice_mut(0, len))
+        let scan: u64 = 0
+        match http.next_head(w.c.rx.view_range(0, len), mut scan) {
+            .Whole { head, end } => {
+                w.c.base = 0
+                w.c.end = len
+                w.c.body_from = end
+                w.c.body_to = len
+                w.c.head = head
+                w.c.h3 = number
+                answer(mut w.c)
+                if w.c.then is .Some(then) {
+                    let p: Parked = lift(mut w.c)
+                    p.wire.push_bytes(w.c.rx.view_range(0, len))
+                    let _ = file(mut w, 0, move p, then)
+                }
+            },
+            _ => {
+                w.c.h3 = number
+                refuse(mut w.c, 400)
+            },
+        }
+        w.c.h3 = 0
+    }
+}
+
+/// The wait of an HTTP/3 request is over.
+priv fn h3_resume<S>(mut w: Worker<S>, slot: u64) needs { Native } {
+    let ahead: u64 = Native.h3_ahead(w.parked[slot].h3)
+    // The client has gone, or takes nothing of what it has.
+    if ahead == GONE { let _ = unfile(mut w, slot); return }
+    if ahead > STREAM_AHEAD {
+        timer_push(mut w.timers, Timer { at: w.us + STREAM_RETRY_US, slot: slot.to_u32(), serial: w.parked[slot].serial })
+        return
+    }
+    let then: fn(mut Ctx<S>) = w.thens[slot]
+    let p: Parked = unfile(mut w, slot)
+    let wire: std.bytes.Bytes = std.mem.replace(mut p.wire, std.bytes.Bytes.new())
+    std.mem.swap(mut w.c.rx, mut wire)
+    go_on(mut w.c, move p, then)
+    std.mem.swap(mut w.c.rx, mut wire)
+    if w.c.then is .Some(next) {
+        let again: Parked = lift(mut w.c)
+        again.wire = move wire
+        let _ = file(mut w, 0, move again, next)
+    }
+    w.c.h3 = 0
+}
+
+/// What `h3_ahead` says of a request whose client has gone.
+priv const GONE: u64 = 0xffff_ffff_ffff_ffff
+
+/// Answers the request in `c`, or begins to if `more` follows.
+priv fn h3_answer<S>(mut c: Ctx<S>, more: bool) needs { Native } {
+    if c.code < 200 || c.code > 599 { c.code = 500; c.out_body.clear() }
+    let bodiless: bool = c.head.method is .Head || c.code == 204 || c.code == 304
+    let lines: std.bytes.Bytes = std.bytes.Bytes.new()
+    // `Date: ...`, as every version says it.
+    lines.push_bytes(c.date)
+    if c.code != 204 && c.code != 304 {
+        if !c.kind.is_empty() {
+            lines.push_str("content-type: ")
+            lines.push_str(c.kind)
+            lines.push_str("\r\n")
+        }
+        if c.flow is .Whole {
+            lines.push_str("content-length: ")
+            lines.push_u64(c.out_body.len())
+            lines.push_str("\r\n")
+        }
+    }
+    lines.push_bytes(c.fields)
+    let n: u64 = lines.len()
+    Native.h3_answer(c.h3, c.code.to_u32(), mut lines.slice_mut(0, n), c.out_body, bodiless, more)
+    c.out_body.clear()
+}

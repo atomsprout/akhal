@@ -1,0 +1,64 @@
+namespace live_h3
+
+@derive(Copy)
+struct State {}
+
+fn sum(mut c: akhal.Ctx<State>) { let n: i64 = (c.query_i64("a") ?? 0) + (c.query_i64("b") ?? 0); c.number(200, n) }
+fn echo(mut c: akhal.Ctx<State>) { let b: Vec<u8> = c.body().to_vec(); c.bytes(200, "application/octet-stream", b) }
+fn heads(mut c: akhal.Ctx<State>) {
+    let t: str = "${std.text.from_utf8_lossy(c.path())} ${c.header("host") ?? "-"} ${c.header("x-a") ?? "-"} ${c.cookie("b") ?? "-"}"
+    c.set("X-Mixed-Case", "Yes")
+    c.text(207, t)
+}
+fn big(mut c: akhal.Ctx<State>) {
+    let b: Vec<u8> = Vec.filled(std.num.min((c.param_i64("n") ?? 0).to_u64(), 50_000_000), 'x')
+    c.bytes(200, "text/plain", b)
+}
+fn count(mut c: akhal.Ctx<State>) {
+    if c.kept().is_empty() { c.stream(200, "text/event-stream"); c.keep("0") }
+    let i: i64 = (akhal.parse_i64(c.kept()) ?? 0) + 1
+    c.event("tick", "$i")
+    c.keep("$i")
+    if i < (c.param_i64("n") ?? 0) { c.again(20) }
+}
+/// Writes as fast as the client takes it, without an end.
+fn flood(mut c: akhal.Ctx<State>) {
+    if c.kept().is_empty() { c.stream(200, "text/plain"); c.keep("on") }
+    let b: Vec<u8> = Vec.filled(100_000, 'x')
+    c.write(b)
+    c.again(0)
+}
+fn wait(mut c: akhal.Ctx<State>) { c.after((c.param_i64("ms") ?? 0).to_u64(), echo) }
+fn task(mut c: akhal.Ctx<State>) { let b: Vec<u8> = c.body().to_vec(); c.task("echo", b, tasked) }
+fn tasked(mut c: akhal.Ctx<State>) { let b: Vec<u8> = c.reply_body().to_vec(); c.bytes(200, "text/plain", b) }
+fn trap(mut c: akhal.Ctx<State>) { let none: Vec<u8> = []; c.number(200, none[c.body().len].to_i64()) }
+fn said(mut c: akhal.Ctx<State>) {}
+
+layer Work: akhal.Tasks { fn run(name: str, input: [u8]) -> Vec<u8> fails { akhal.TaskFailed } { input.to_vec() } }
+
+fn port(name: str) -> u16 needs { std.sys.Env } { (std.num.parse_u64(std.sys.Env.var(name) ?? "0") ?? 0).to_u16() }
+
+pub fn main() -> u8 {
+    let r: akhal.Routes<State> = akhal.routes()
+    r.get("/sum", sum)
+    r.post("/echo", echo)
+    r.get("/heads/*rest", heads)
+    r.get("/big/{n}", big)
+    r.get("/count/{n}", count)
+    r.get("/flood", flood)
+    r.post("/wait/{ms}", wait)
+    r.post("/task", task)
+    r.get("/trap", trap)
+    r.ws("/ws", said)
+    r.files("/static", "tests/files")
+    provide { std.sys.Host, akhal.Native, akhal_h3.Native, Work } {
+        akhal_h3.enable()
+        let o: akhal.Options = akhal.Options {
+            port: port("PORT"), tls_port: port("TLS_PORT"), h3_port: port("TLS_PORT"), workers: port("WORKERS").to_u64(), helpers: 1,
+            request_ms: 2_000, idle_ms: 4_000,
+            engine: if std.sys.Env.var("ENGINE") == .Some("epoll") { .Epoll } else { .Auto },
+            cert: std.sys.Env.var("CERT") ?? "", key: std.sys.Env.var("KEY") ?? "",
+        }
+        try { akhal.serve_with_tasks(State {}, r, o)?; 0 } catch { e => { std.sys.Stdio.eprintln("live_h3: $e"); 1 } }
+    }
+}

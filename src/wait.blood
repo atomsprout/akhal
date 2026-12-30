@@ -55,6 +55,8 @@ priv struct Parked {
     /// The call to another server or a helper, or 0.
     call: u64 = 0,
     reply: Reply,
+    /// The HTTP/3 request, or 0. It has no connection here, and `wire` holds its bytes.
+    h3: u64 = 0,
     /// The next stream of the connection whose wait is over and that waits for a send, from 1.
     next: u32 = 0,
     /// When a stream's client was first found not to take what it has.
@@ -122,7 +124,7 @@ priv fn lift<S>(mut c: Ctx<S>) -> Parked {
     let flow: Flow = c.flow
     c.flow = .Whole
     Parked {
-        stream: c.h2_stream, wire: std.bytes.Bytes.new(),
+        stream: c.h2_stream, h3: c.h3, wire: std.bytes.Bytes.new(),
         ask: std.mem.replace(mut c.ask, .Time), wait_ms: c.wait_ms, reply: no_reply(),
         head: c.head,
         end: c.end - c.base, body_from: c.body_from - c.base, body_to: c.body_to - c.base,
@@ -154,6 +156,7 @@ priv fn go_on<S>(mut c: Ctx<S>, move p: Parked, then: fn(mut Ctx<S>)) needs { Na
     c.unpacked = p.unpacked
     c.flow = p.flow
     c.h2_stream = p.stream
+    c.h3 = p.h3
     // Middleware that waited has the rest of the chain before it.
     c.step = p.step
     c.stop = p.stop
@@ -174,8 +177,7 @@ priv fn file<S>(mut w: Worker<S>, id: u64, move p: Parked, then: fn(mut Ctx<S>))
     let slot: u32 = (try w.parked_free.pop()).ok() ?? w.parked.len().to_u32()
     let serial: u32 = if slot.to_u64() < w.parked.len() { w.parked[slot.to_u64()].serial % 0xffff_ffff + 1 } else { 1 }
     p.serial = serial
-    p.conn = id.to_u32()
-    p.owner = w.conns[id].serial
+    if p.h3 == 0 { p.conn = id.to_u32(); p.owner = w.conns[id].serial }
     let user: u64 = (slot.to_u64() << 32) | serial.to_u64()
     match p.ask {
         .Time => {},
@@ -328,6 +330,7 @@ priv const STREAM_PATIENCE_US: i64 = 30_000_000
 /// is sending.
 priv fn ready_parked<S>(mut w: Worker<S>, slot: u32) needs { Native } {
     let at: u64 = slot.to_u64()
+    if w.parked[at].h3 != 0 { h3_resume(mut w, at); return }
     let id: u64 = w.parked[at].conn.to_u64()
     if w.conns[id].fd < 0 || w.conns[id].serial != w.parked[at].owner { let _ = unfile(mut w, at); return }
     let busy: bool = w.conns[id].sending || !w.conns[id].tx.is_empty()
@@ -374,13 +377,16 @@ priv fn run_side<S>(mut w: Worker<S>) needs { Native } {
             Native.call_copy(call, 1, mut r.head.slice_mut(0, r.head.len()))
             r.body.resize(Native.call_size(call, 2), 0)
             Native.call_copy(call, 2, mut r.body.slice_mut(0, r.body.len()))
+            // Of a task that failed, the answer is why.
+            if Native.call_failed(call) { r.error = std.text.from_utf8_lossy(r.body) }
             Native.call_free(call)
             w.parked[slot].call = 0
             w.parked[slot].reply = move r
             ready_parked(mut w, slot.to_u32())
         }
-        if n < 64 { return }
+        if n < 64 { break }
     }
+    if w.h3 { h3_run(mut w); Native.h3_flush() }
 }
 
 /// Microseconds the worker may sleep.

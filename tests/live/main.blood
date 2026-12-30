@@ -98,8 +98,10 @@ fn task(mut c: akhal.Ctx<State>) {
 
 fn tasked(mut c: akhal.Ctx<State>) {
     let body: Vec<u8> = c.reply_body().to_vec()
-    if c.reply_status() == 0 { let why: str = c.reply_error(); c.text(503, why) }
-    else { let status: u16 = c.reply_status(); c.bytes(status, "application/octet-stream", body) }
+    if c.reply_status() == 0 { let why: str = c.reply_error(); c.text(503, why); return }
+    if c.reply_status() == 500 { let why: str = c.reply_error(); c.set("X-Why", why) }
+    let status: u16 = c.reply_status()
+    c.bytes(status, "application/octet-stream", body)
 }
 
 layer Work: akhal.Tasks needs { std.sys.Clock } {

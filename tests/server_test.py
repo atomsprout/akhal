@@ -754,7 +754,9 @@ class Waits(unittest.TestCase):
         blob = os.urandom(900_000)
         self.assertEqual(read_reply(self.task(b"echo", blob)), (200, blob))
         self.assertEqual(read_reply(self.task(b"echo")), (200, b""))
-        self.assertEqual(read_reply(self.task(b"none")), (500, b"no task none"))
+        f = self.task(b"none")
+        self.assertEqual(f.readline(), b"HTTP/1.1 500 Internal Server Error\r\n")
+        self.assertIn(b"X-Why: no task none\r\n", f.read(300))
 
     def test_slow_tasks_do_not_hold_the_worker(self):
         start = time.monotonic()

@@ -1,0 +1,11 @@
+/// HTTP/3 for Akhal. Call `akhal_h3.enable()` in `main` before `akhal.serve`, and set
+/// `Options.h3_port`, `cert` and `key`.
+namespace akhal_h3
+
+/// Provide it in `main` beside `akhal.Native`.
+pub extern service Native {
+    priv fn put_in_place() = "akhal_h3_enable"
+}
+
+/// Lets `akhal.serve` serve HTTP/3 on `Options.h3_port`.
+pub fn enable() needs { Native } { Native.put_in_place() }

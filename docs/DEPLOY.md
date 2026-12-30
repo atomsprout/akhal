@@ -49,6 +49,10 @@ again when they change, which suits certificates that are renewed every few week
 Behind a proxy that ends TLS, serve cleartext to it on a port only it can reach. Akhal does not read
 `X-Forwarded-For`; `c.header("x-forwarded-for")` does, and only means something when the proxy sets it.
 
+For HTTP/3, the UDP port has to be open as well (`-p 443:443/udp` for a container), and a proxy or load
+balancer in front must keep each client's datagrams on one server. The largest socket buffers the kernel
+allows are worth raising on a busy server: `sysctl net.core.rmem_max=4194304 net.core.wmem_max=4194304`.
+
 ## How many processes
 
 There is a supervisor, a worker for each CPU the process may use, and `Options.helpers` helpers. A

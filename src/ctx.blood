@@ -96,6 +96,8 @@ pub struct Ctx<S> {
     priv files: Vec<Kept>,
     /// Fields that follow the body, which only HTTP/2 can carry.
     priv trailers: std.bytes.Bytes,
+    /// The number of the HTTP/3 request being answered, or 0.
+    priv h3: u64,
 }
 
 /// Runs the next middleware or the handler. Code after `c.next()` runs once the response has been

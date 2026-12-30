@@ -226,6 +226,7 @@ priv fn settle_answer<S>(mut c: Ctx<S>) needs { Native } {
 priv fn write_response<S>(mut c: Ctx<S>) needs { Native } {
     if c.squeeze { squeeze_body(mut c) }
     if c.h2_stream != 0 { h2_answer(mut c, c.h2_stream); return }
+    if c.h3 != 0 { h3_answer(mut c, false); return }
     push_status(mut c)
     c.out.push_bytes(c.date)
     let bare: bool = c.code == 204 || c.code == 304

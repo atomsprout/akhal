@@ -22,6 +22,10 @@ pub struct Options {
     pub tls_port: u16 = 0,
     pub cert: str = "",
     pub key: str = "",
+    /// The UDP port HTTP/3 is served on, with `cert` and `key`, or 0. It takes the package `akhal_h3`, and
+    /// `akhal_h3.enable()` before `serve`. Browsers come to it when an answer over TCP says so, with
+    /// `Alt-Svc: h3=":443"`.
+    pub h3_port: u16 = 0,
     /// Ports to answer on beside `port` and `tls_port`. Cleartext HTTP/2 needs no setting: a
     /// connection that opens with its preface is served as HTTP/2 whichever port took it.
     pub listen: Vec<Listen> = [],
@@ -67,6 +71,10 @@ pub enum ServeError {
     Listen(std.sys.IoError),
     /// The certificate or key could not be read, or they do not belong together.
     Certificate,
+    /// The UDP port could not be opened.
+    H3Listen,
+    /// `Options.h3_port` is set, and `akhal_h3` is of another version than `akhal`, or `akhal_h3.enable()` was not called.
+    NoHttp3,
     /// The system refused an event queue or a process.
     System,
 }
@@ -177,6 +185,8 @@ priv struct Worker<S> {
     /// Where the last pass over the connections' queues stopped.
     probe: u64 = 0,
     /// The bytes of the messages connections have begun, one per connection that has one.
+    /// It serves HTTP/3.
+    h3: bool,
     msgs: Vec<std.bytes.Bytes>,
     msg_free: Vec<u32>,
 }
@@ -497,6 +507,7 @@ priv fn poll_epoll<S>(mut w: Worker<S>, timeout_us: i64, o: Options, mut events:
     let n: i32 = Native.epoll_wait(w.ep, mut events, timeout_us)
     tick(mut w, o)
     run_timers(mut w)
+    if w.h3 { Native.h3_flush() }
     for i in 0..std.num.max(n, 0).to_u64() {
         let token: u32 = events[i] & 0x7fff_ffff
         if token == SIDE { run_side(mut w); continue }
@@ -528,17 +539,18 @@ priv fn poll_epoll<S>(mut w: Worker<S>, timeout_us: i64, o: Options, mut events:
 }
 
 /// One worker, until its process is told to stop.
-priv fn work<S>(move c: Ctx<S>, move on: Vec<Door>, o: Options) needs { Native } {
+priv fn work<S>(move c: Ctx<S>, move on: Vec<Door>, udp: i32, o: Options) needs { Native } {
     let ring: u64 = if o.engine == .Auto { Native.ring_new() } else { 0 }
     let ep: i32 = if ring == 0 { Native.epoll_new() } else { -1 }
     if ring == 0 && ep < 0 { return }
     let side: i32 = Native.side_new()
     if side < 0 { return }
+    if udp >= 0 && !Native.h3_start(udp, o.max_body, o.max_held / 2, o.request_ms.to_i64(), o.idle_ms.to_i64()) { return }
     if ring == 0 { let _ = Native.epoll_add(ep, side, SIDE, false) } else { Native.ring_watch(ring, side) }
     let w: Worker<S> = Worker {
         c, ep, on, conns: [], free: [], again: [],
         parked: [], thens: [], parked_free: [], timers: [], us: Native.now_us(), now: Native.now_us() / 1000, second: 0, max_body: o.max_body,
-        accepting: true, ring, spare: [], h2s: [], h2_free: [], msgs: [], msg_free: [],
+        accepting: true, ring, spare: [], h2s: [], h2_free: [], h3: udp >= 0, msgs: [], msg_free: [],
     }
     w.c.rx = std.bytes.Bytes.zeroed(RECV_BYTES)
     // io_uring wants blocking listeners, and a respawned worker may differ from the last one.
@@ -617,6 +629,8 @@ pub fn serve_with_tasks<S>(move state: S, r: Routes<S>, o: Options = Options {})
     // The supervisor keeps every listener open, so a connection that arrives while a worker is
     // being replaced waits for the new one.
     let on: Vec<Vec<Door>> = []
+    let udp: Vec<i32> = Vec.filled(count, -1)
+    if o.h3_port != 0 { h3_open(o, mut udp)? }
     for _i in 0..count {
         let doors: Vec<Door> = [Door { fd: listener(o.host, o.port, o.backlog)?, tls: 0 }]
         if o.tls_port != 0 { doors.push(Door { fd: listener(o.host, o.tls_port, o.backlog)?, tls }) }
@@ -642,7 +656,7 @@ pub fn serve_with_tasks<S>(move state: S, r: Routes<S>, o: Options = Options {})
     }
     for i in 0..count {
         let pid: i32 = Native.fork(if pin { i.to_i32() } else { -1 })
-        if pid == 0 { work(move c, std.mem.take(mut on[i]), o); Native.exit(0); return }
+        if pid == 0 { work(move c, std.mem.take(mut on[i]), udp[i], o); Native.exit(0); return }
         if pid < 0 { fail .System }
         pids[i] = pid
     }
@@ -655,7 +669,7 @@ pub fn serve_with_tasks<S>(move state: S, r: Routes<S>, o: Options = Options {})
             Native.sleep_ms(100)
             let pid: i32 = Native.fork(if pin && i < count { i.to_i32() } else { -1 })
             if pid == 0 && i >= count { help(); Native.exit(0); return }
-            if pid == 0 { work(move c, on[i].clone(), o); Native.exit(0); return }
+            if pid == 0 { work(move c, on[i].clone(), udp[i], o); Native.exit(0); return }
             pids[i] = pid
         }
     }

@@ -62,8 +62,8 @@ pub fn Ctx.echo_message<S>(mut c: Ctx<S>) {
 /// Answers the upgrade request on a `Routes.ws` route, or refuses it. The connection speaks
 /// WebSocket from the next byte on.
 priv fn upgrade<S>(mut c: Ctx<S>) needs { Native } {
-    if c.h2_stream != 0 {
-        // RFC 8441's upgrade over HTTP/2 is not served; the route is there for HTTP/1.1.
+    if c.h2_stream != 0 || c.h3 != 0 {
+        // The upgrades of RFC 8441 and 9220, over HTTP/2 and HTTP/3, are not served; the route is there for HTTP/1.1.
         c.text(501, "WebSocket needs HTTP/1.1 on this server")
         write_response(mut c)
         return

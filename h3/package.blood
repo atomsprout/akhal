@@ -1,0 +1,14 @@
+/// `akhal_h3`: HTTP/3 for Akhal, by ngtcp2, nghttp3 and OpenSSL 3.5 or newer.
+Package {
+    name: "akhal_h3"
+    version: "0.2.0"
+    src: "src"
+    ffi: Ffi {
+        symbols: ["akhal_h3_*"]
+        linux: Link {
+            c_sources: ["native/h3.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2"]
+            libs: ["ngtcp2", "ngtcp2_crypto_ossl", "nghttp3", "ssl", "crypto"]
+        }
+    }
+}

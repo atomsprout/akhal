@@ -46,6 +46,7 @@ jobs:
           sudo mkdir -p /opt/blood
           sudo tar xzf /tmp/blood.tar.gz -C /opt/blood
           echo /opt/blood >> "$GITHUB_PATH"
+      - run: cmp native/h3.h h3/native/h3.h
       - run: blood check
       - run: blood test
       - name: Build the servers
@@ -62,3 +63,32 @@ jobs:
         run: python3 tests/examples_test.py out
       - name: Drive the HttpArena entry
         run: python3 httparena/test.py out/arena
+
+  # Ubuntu 24.04 has no ngtcp2, so HTTP/3 is tested in a container that has.
+  http3:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    container:
+      image: ubuntu:26.04
+      options: --security-opt seccomp=unconfined
+    env:
+      BLOOD: 0.0.26
+    steps:
+      - name: Install the C libraries
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates clang curl git libdeflate-dev \
+            libnghttp3-dev libngtcp2-crypto-ossl-dev libngtcp2-dev libssl-dev liburing-dev lld openssl procps python3-aioquic
+      - uses: actions/checkout@v4
+      - name: Install Blood
+        run: |
+          curl -fsSL -o /tmp/blood.tar.gz "https://github.com/anomalyco/blood/releases/download/v$BLOOD/blood-$BLOOD-linux-x86_64.tar.gz"
+          echo "48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6  /tmp/blood.tar.gz" | sha256sum -c -
+          mkdir -p /opt/blood
+          tar xzf /tmp/blood.tar.gz -C /opt/blood
+          echo /opt/blood >> "$GITHUB_PATH"
+      - run: blood build live_h3.main -o live_h3
+      - name: Drive a server on io_uring
+        run: python3 tests/h3_test.py ./live_h3
+      - name: Drive a server on epoll
+        run: ENGINE=epoll python3 tests/h3_test.py ./live_h3

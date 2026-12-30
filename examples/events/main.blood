@@ -22,11 +22,10 @@ fn page(mut c: akhal.Ctx<State>) { c.bytes(200, "text/html; charset=utf-8", PAGE
 
 /// Server-sent events: the time, every second, until the client leaves.
 fn clock(mut c: akhal.Ctx<State>) {
-    // Runs once for each event. Only the first time nothing is kept yet.
-    if c.kept().is_empty() {
+    // Runs once for each event.
+    if !c.streaming() {
         c.set("Cache-Control", "no-store")
         c.stream(200, "text/event-stream")
-        c.keep("begun")
     }
     c.event("tick", "${c.now()}")
     c.again(1000)
@@ -34,7 +33,7 @@ fn clock(mut c: akhal.Ctx<State>) {
 
 /// A body written a word at a time, as a language model's answer would be.
 fn story(mut c: akhal.Ctx<State>) {
-    if c.kept().is_empty() { c.stream(200, "text/plain; charset=utf-8"); c.keep("0") }
+    if !c.streaming() { c.stream(200, "text/plain; charset=utf-8"); c.keep("0") }
     let i: i64 = akhal.parse_i64(c.kept()) ?? 0
     // No `again`: the body ends here.
     if i >= std.num.min(c.query_i64("words") ?? 10, 1000) { c.write("the end.\n"); return }

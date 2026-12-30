@@ -191,12 +191,15 @@ pub fn main() -> u8 {
 ```
 
 Input and output are bytes; `std.json.encode` and `c.reply_json` carry values. `reply_status` is 200
-when the task did its work, 500 when it failed, and 0 when no answer came within 30 seconds or there
+when the task did its work, 500 when it failed, with its `why` in `c.reply_error()`, and 0 when no answer came within 30 seconds or there
 are no helpers. A helper does one task at a time, so `helpers` is how many can block at once. One that
-traps fails its task and is started again.
+traps fails its task and is started again. To log from a task, let the layer have
+`needs { std.sys.Stdio }` and call `std.sys.Stdio.eprintln`.
 
 The helpers are forked from the process that called `serve_with_tasks`: open a database in the task,
 not before. [`examples/notes`](../examples/notes/main.blood) is a JSON API over SQLite made this way.
+It has one helper: SQLite has one writer, and Blood 0.0.26's `bsqlite` answers a second with `Busy` at
+once, whatever `set_busy_timeout` says. With more helpers, a task has to try again when it gets `Busy`.
 
 ### Time and random bytes
 
@@ -207,11 +210,11 @@ names, as a `Vec<u8>`: `std.enc.hex_str(c.random(16))`.
 
 `c.stream(status, kind)` begins a body that is sent piece by piece, `c.write(bytes)` adds to it, and
 what a handler has written goes out when it returns. A handler that ends in a wait goes on with the
-body in the next one, and the first that does not ends it.
+body in the next one, and the first that does not ends it. `c.streaming()` says whether it has begun.
 
 ```blood
 fn story(mut c: akhal.Ctx<State>) {
-    if c.kept().is_empty() { c.stream(200, "text/plain; charset=utf-8"); c.keep("0") }
+    if !c.streaming() { c.stream(200, "text/plain; charset=utf-8"); c.keep("0") }
     let i: i64 = akhal.parse_i64(c.kept()) ?? 0
     if i >= 10 { c.write("the end.\n"); return }
     c.write("word $i, ")
@@ -226,23 +229,22 @@ stream and nothing piles up. The body is not compressed.
 
 ### A stream that asks a database
 
-Every turn of this handler but the first has the answer to a task. The stream begins once it is known
-that there is something to tell, so that a 404 is still possible:
+The first task is asked for before the stream begins, so that a 404 is still possible. `shown` then runs
+by turns after a task and after a second's wait, and `keep` says which it was:
 
 ```blood
-fn live(mut c: akhal.Ctx<State>) {
-    let turn: str = c.kept()
-    if turn == "" || turn == "ask" {
-        c.keep(if turn == "" { "first" } else { "next" })
-        let id: str = c.param("id") ?? ""
-        c.task("count", id, c.current())
+fn live(mut c: akhal.Ctx<State>) { c.keep("asked"); c.task("count", c.param("id") ?? "", shown) }
+
+fn shown(mut c: akhal.Ctx<State>) {
+    if c.kept() == "waited" {
+        c.keep("asked")
+        c.task("count", c.param("id") ?? "", c.current())
         return
     }
-    // "first" or "next": the task is done.
-    if c.reply_status() != 200 { if turn == "first" { c.text(404, "no such thing\n") }; return }
-    if turn == "first" { c.set("Cache-Control", "no-store"); c.stream(200, "text/event-stream") }
+    if c.reply_status() != 200 { if !c.streaming() { c.text(404, "no such thing\n") }; return }
+    if !c.streaming() { c.set("Cache-Control", "no-store"); c.stream(200, "text/event-stream") }
     c.event("count", std.text.from_utf8_lossy(c.reply_body()))
-    c.keep("ask")
+    c.keep("waited")
     c.again(1000)
 }
 ```
@@ -325,6 +327,45 @@ OpenSSL does the TLS. A port in `listen` with `h2` offers HTTP/2 in the handshak
 without TLS works on every cleartext port, for clients that begin with it. Handlers are the same
 whichever version carried the request.
 
+## HTTP/3
+
+HTTP/3 is a package of its own, `akhal_h3`, because it needs libraries that not every system has:
+ngtcp2 1.16 with its OpenSSL part, nghttp3 1.12 and OpenSSL 3.5, or newer ones. On Ubuntu 26.04 they are
+`libngtcp2-dev libngtcp2-crypto-ossl-dev libnghttp3-dev libssl-dev`; Ubuntu 24.04 does not have them.
+
+`package.blood` gets it from the same commit as Akhal, beside the entry for `akhal`:
+
+```blood
+Dep {
+    name: "akhal_h3"
+    source: .Git { url: "https://github.com/atomsprout/akhal.git", tag: "v0.2.0", path: "h3" }
+    allow_ffi: true
+}
+```
+
+and `main` turns it on:
+
+```blood
+fn moved(mut c: akhal.Ctx<State>) { c.set("Alt-Svc", "h3=\":443\"; ma=86400"); c.next() }
+
+pub fn main() -> u8 {
+    let r: akhal.Routes<State> = app()
+    r.wrap(moved)
+    provide { std.sys.Host, akhal.Native, akhal_h3.Native } {
+        akhal_h3.enable()
+        let o: akhal.Options = akhal.Options {
+            port: 80, tls_port: 443, h3_port: 443, cert: "/etc/ssl/site.pem", key: "/etc/ssl/site.key",
+        }
+        try { akhal.serve(State {}, r, o)?; 0 } catch { e => { std.sys.Stdio.eprintln("$e"); 1 } }
+    }
+}
+```
+
+The handlers are the same. A browser begins over TCP and changes to HTTP/3 when an answer has that
+`Alt-Svc` header; UDP has to reach the port too. Waits, streams, files, compression and tasks work as over
+the other versions. WebSockets and gRPC do not come over HTTP/3, and neither do 0-RTT and connections that
+move to another address. A handler gets a request when all of it has arrived.
+
 ## JSON of any shape
 
 `std.json.Value` holds JSON without a type to bind it to: `c.json<State, std.json.Value>()?`, and
@@ -369,7 +410,8 @@ test "ada is greeted" {
 ```
 
 Waits take no time there. `c.stub_reply(200, body)`, before `exchange`, is what the next `fetch` or
-`task` is answered with, and `c.stub_reply(0, "timed out")` is none.
+`task` is answered with, and `c.stub_reply(0, "timed out")` is none. For several, call it several times.
+A wait for which none is left fails, with status 0.
 
 ## Signatures
 
@@ -391,6 +433,7 @@ fn kept() -> str
 fn now() -> i64
 fn random(n: u64) -> Vec<u8>
 fn stream(status: u16, kind: str)
+fn streaming() -> bool
 fn write(piece: [u8])
 fn event(event: str, data: str)
 fn message() -> [u8]
@@ -412,6 +455,7 @@ some of your own.
 | `helpers` | 0 | processes that run tasks |
 | `tls_port`, `cert`, `key` | off | HTTPS |
 | `listen` | `[]` | more ports |
+| `h3_port` | off | HTTP/3 over UDP, with `akhal_h3` and the same `cert` and `key` |
 | `max_body` | 1 MiB | the largest request body |
 | `inflate_body` | 0 | what a compressed one may inflate to |
 | `idle_ms`, `request_ms` | 75,000, 30,000 | how long a connection may idle, and a request take to arrive |

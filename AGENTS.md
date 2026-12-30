@@ -17,6 +17,7 @@ work in a container with the packages the README lists.
 | `src/sys.blood` | the C functions, declared |
 | `native/akhal.c`, `ring.c` | sockets and TLS; io_uring |
 | `native/side.c` | requests to other servers, and helper processes |
+| `h3/`, `src/h3.blood`, `native/h3.h` | HTTP/3: the optional package, the core's side of it, and the table between them |
 | `src/*_tests.blood` | unit tests, without sockets |
 | `tests/` | tests of running servers |
 | `httparena/` | the HttpArena entry; `image/` pins the published commit it is built from |
@@ -32,6 +33,9 @@ for e in hello notes login upload events; do blood build $e.main -o out/$e; done
 blood build arena.main -o arena && python3 httparena/test.py ./arena
 ```
 
+`tests/h3_test.py` needs ngtcp2, nghttp3 and aioquic, which Ubuntu 26.04 has: `blood build live_h3.main -o
+live_h3 && python3 tests/h3_test.py ./live_h3`.
+
 Run them all: the two engines share little below `feed`, and a change to one is often missing in the
 other. A container needs `--security-opt seccomp=unconfined`, or everything runs on epoll. CI runs the
 same on every push.
@@ -46,5 +50,6 @@ same on every push.
 - Bytes from the network have a limit before they have a buffer.
 - The path of a small `GET` allocates nothing. Measure it before and after a change there, with
   interleaved runs: one machine differs from itself by 10%.
+- `native/h3.h` and `h3/native/h3.h` are one file twice, because a package gets no file of another.
 - Public items have a doc comment, and an entry in `docs/GUIDE.md`. Comments say why.
 - `httparena/image/package.lock` names a pushed commit. Change it only after pushing.

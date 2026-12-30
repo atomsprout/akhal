@@ -1,7 +1,7 @@
 # Akhal
 
 An Express-style HTTP framework for [Blood](https://github.com/anomalyco/blood), built for speed:
-HTTP/1.1, HTTP/2, WebSocket, server-sent events, gRPC and TLS 1.3, from one `serve`.
+HTTP/1.1, HTTP/2, HTTP/3, WebSocket, server-sent events, gRPC and TLS 1.3, from one `serve`.
 
 > **Prototype.** Blood is pre-alpha and Akhal is young: APIs will change, and neither belongs in
 > production yet. Linux only.
@@ -107,6 +107,7 @@ A model has seen little Blood and no Akhal, so give it the documentation:
   when there is one worker for each. Nothing is shared and nothing is locked.
 - Connections, HTTPS included, run on io_uring on Linux 6.1 or newer, and on epoll where the kernel
   lacks it or forbids it, as Docker does by default.
+- HTTP/3 is an optional package, `akhal_h3`, over ngtcp2 and nghttp3. Without it nothing links them.
 - A handler that waits leaves the worker's context, and costs no thread. What blocks runs in helper
   processes.
 - A handler that traps ends its worker and drops that worker's connections. The supervisor starts

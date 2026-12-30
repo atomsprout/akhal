@@ -26,6 +26,10 @@ pub fn Ctx.stream<S>(mut c: Ctx<S>, status: u16, kind: str) {
     c.flow = .Asked
 }
 
+/// Whether `stream` has begun a body for this request. A handler that takes turns with `again` sees by it
+/// which is the first.
+pub fn Ctx.streaming<S>(c: Ctx<S>) -> bool { !(c.flow is .Whole) }
+
 /// Adds `piece` to a body begun with `stream`.
 pub fn Ctx.write<S>(mut c: Ctx<S>, piece: [u8]) { if !(c.flow is .Whole) { c.out_body.push_bytes(piece) } }
 
@@ -62,6 +66,11 @@ priv fn write_part<S>(mut c: Ctx<S>) needs { Native } {
     // Nothing of the body goes out, so there is nothing to wait for either.
     if bare { c.then = .None; c.out_body.clear() }
     if c.h2_stream != 0 { h2_part(mut c, c.h2_stream, first); return }
+    if c.h3 != 0 {
+        if first { c.flow = .Open; h3_answer(mut c, c.then is .Some(_)) }
+        else { Native.h3_write(c.h3, c.out_body, c.then is .Some(_)); c.out_body.clear() }
+        return
+    }
     let chunked: bool = c.head.minor != 0
     if first {
         c.flow = .Open
