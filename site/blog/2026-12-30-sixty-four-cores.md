@@ -28,7 +28,8 @@ that now points elsewhere is noticed.
 | 1 worker | 9.4 µs | 5.2 µs |
 | 6 workers | 18.6 µs | 6.9 µs |
 
-These are from our 12-CPU test container. The 64-core machine has not measured the change yet.
+These are from our 12-CPU test container. *Added after the second run on the 64-core machine, the same
+day:* 768,813 requests a second there, from 45,601, and 20th of 71. The leaders do twice that.
 
 ## 59 bytes where 23 do
 

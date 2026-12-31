@@ -62,7 +62,7 @@
 
   <div class="numbers">
     <div class="number">
-      <div class="big">4.30 M</div>
+      <div class="big">4.29 M</div>
       <div class="ah-small">requests a second on HttpArena's baseline, the most of 172 entries when it ran</div>
     </div>
     <div class="number">
@@ -225,7 +225,7 @@ app.<span class="f">wrap</span>(server_name)
 <section class="wrap" id="speed">
   <h2>What it measures</h2>
   <p class="sub">
-    On the 64 cores of <a href="https://www.http-arena.com">HttpArena</a>, 2026-12-30: the first run of
+    On the 64 cores of <a href="https://www.http-arena.com">HttpArena</a>, 2026-12-30: the second run of
     Akhal's entry, placed among the published results with engines left out.
   </p>
   <table>
@@ -233,24 +233,27 @@ app.<span class="f">wrap</span>(server_name)
       <tr><th>Test</th><th>Akhal</th><th>Place</th></tr>
     </thead>
     <tbody>
-      <tr><td>baseline</td><td>4,298,861 requests/s</td><td>1 of 172</td></tr>
-      <tr><td>async</td><td>3,003,821 requests/s</td><td>1 of 164</td></tr>
-      <tr><td>WebSocket echo, 4,096 connections</td><td>4,470,780 messages/s</td><td>1 of 79</td></tr>
-      <tr><td>json, any shape</td><td>502,119 requests/s</td><td>2 of 38</td></tr>
-      <tr><td>connections-1m</td><td>27.5 µs of CPU per request</td><td>4 of 71</td></tr>
-      <tr><td>json, compressed, 4,096 connections</td><td>1,021,410 requests/s</td><td>8 of 162</td></tr>
-      <tr><td>json, over TLS</td><td>1,756,704 requests/s</td><td>12 of 162</td></tr>
-      <tr><td>baseline over HTTP/2, 256 connections</td><td>12,880,179 requests/s</td><td>12 of 73</td></tr>
-      <tr><td>8 Gbit/s of bodies</td><td>45.9 µs of CPU per request</td><td>17 of 160</td></tr>
-      <tr><td>latency-10k</td><td>30.3 µs of CPU per request</td><td>43 of 172</td></tr>
-      <tr><td>static files over HTTP/2, 1,024 connections</td><td>45,601 requests/s</td><td>64 of 71</td></tr>
+      <tr><td>baseline</td><td>4,292,776 requests/s</td><td>1 of 172</td></tr>
+      <tr><td>async</td><td>3,004,391 requests/s</td><td>1 of 164</td></tr>
+      <tr><td>WebSocket echo, 4,096 connections</td><td>4,479,325 messages/s</td><td>1 of 79</td></tr>
+      <tr><td>connections-1m</td><td>27.7 µs of CPU per request</td><td>4 of 71</td></tr>
+      <tr><td>baseline over HTTP/3</td><td>6,504,743 requests/s</td><td>5 of 38</td></tr>
+      <tr><td>json, any shape</td><td>373,978 requests/s</td><td>6 of 38</td></tr>
+      <tr><td>json, compressed, 4,096 connections</td><td>1,097,710 requests/s</td><td>7 of 162</td></tr>
+      <tr><td>baseline over HTTP/2, 256 connections</td><td>14,860,994 requests/s</td><td>7 of 73</td></tr>
+      <tr><td>static files over HTTP/3</td><td>750,108 requests/s</td><td>7 of 37</td></tr>
+      <tr><td>json, over TLS</td><td>1,796,468 requests/s</td><td>10 of 162</td></tr>
+      <tr><td>8 Gbit/s of bodies</td><td>45.8 µs of CPU per request</td><td>17 of 160</td></tr>
+      <tr><td>static files over TLS</td><td>847,272 requests/s</td><td>18 of 102</td></tr>
+      <tr><td>static files over HTTP/2, 1,024 connections</td><td>768,813 requests/s</td><td>20 of 71</td></tr>
+      <tr><td>latency-10k</td><td>29.0 µs of CPU per request</td><td>35 of 172</td></tr>
     </tbody>
   </table>
   <p class="note">
     The run was made for <a href="https://github.com/http-arena/HttpArena/pull/2230">the pull request</a>
-    that proposes the entry. It is not merged, so the leaderboard does not show it. The entry has changed
-    since: static files are answered another way, and json reads its documents with Blood's standard
-    library, which is slower than what ran here. The <a href="/guide/roadmap">roadmap</a> has the rest,
+    that proposes the entry. It is not merged, so the leaderboard does not show it. In the first
+    run static files over HTTP/2 came 64th, before they were kept open, and json came 2nd, before it read
+    its documents with Blood's standard library. The <a href="/guide/roadmap">roadmap</a> has the rest,
     and how Akhal compares on one CPU.
   </p>
 </section>

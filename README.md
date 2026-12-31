@@ -130,18 +130,22 @@ out (2026-12-30):
 
 | Test | Akhal | Place |
 |---|---:|---:|
-| baseline | 4,298,861 requests/s | 1 of 172 |
-| async | 3,003,821 requests/s | 1 of 164 |
-| json, any shape | 502,119 requests/s | 2 of 38 |
-| connections-1m | 27.5 µs of CPU per request | 4 of 71 |
-| 8gbit | 45.9 µs of CPU per request | 17 of 160 |
-| baseline over HTTP/2, 256 connections | 12,880,179 requests/s | 12 of 73 |
-| static files over HTTP/2, 1,024 connections | 45,601 requests/s | 64 of 71 |
+| baseline | 4,292,776 requests/s | 1 of 172 |
+| async | 3,004,391 requests/s | 1 of 164 |
+| connections-1m | 27.7 µs of CPU per request | 4 of 71 |
+| baseline over HTTP/3 | 6,504,743 requests/s | 5 of 38 |
+| json, any shape | 373,978 requests/s | 6 of 38 |
+| baseline over HTTP/2, 256 connections | 14,860,994 requests/s | 7 of 73 |
+| static files over HTTP/3 | 750,108 requests/s | 7 of 37 |
+| 8gbit | 45.8 µs of CPU per request | 17 of 160 |
+| static files over TLS | 847,272 requests/s | 18 of 102 |
+| static files over HTTP/2, 1,024 connections | 768,813 requests/s | 20 of 71 |
 
 The run was made for [the pull request](https://github.com/http-arena/HttpArena/pull/2230) that proposes
-the entry, which is not merged, so the leaderboard does not show it. The entry has changed since: static
-files were the worst of it and are answered another way now, and `json` reads its documents with Blood's
-standard library instead of `akhal.Document`, which was faster. Neither has been measured there again.
+the entry, which is not merged, so the leaderboard does not show it. It is the second run. In the first,
+static files over HTTP/2 came 64th with 45,601 requests/s, before they were kept open. `json` came 2nd
+with 502,119, when it read its documents with `akhal.Document`; it now uses Blood's standard library,
+which is slower.
 
 The rest of this section is from our own machines. Median of 3 rounds of 2 seconds, one CPU for the server, three for wrk, 256 connections, on a
 4-CPU cloud VM (2026-12-29):

@@ -4,30 +4,34 @@
 
 The fastest web framework that is still pleasant to write in: Express-style routes, middleware and
 context, with first place on [HttpArena](https://www.http-arena.com) as the measure. The entry
-is proposed and not merged. Its first run there, on 64 cores (2026-12-30), against the published
+is proposed and not merged. Its second run there, on 64 cores (2026-12-30), against the published
 results with engines left out:
 
 | Test | Akhal | Place |
 |---|---:|---:|
-| baseline | 4,298,861 requests/s | 1 of 172 |
-| async | 3,003,821 requests/s | 1 of 164 |
-| json, any shape | 502,119 requests/s | 2 of 38 |
-| connections-1m | 27.5 µs of CPU per request | 4 of 71 |
-| 8gbit | 45.9 µs of CPU per request | 17 of 160 |
-| baseline over HTTP/2, 256 connections | 12,880,179 requests/s | 12 of 73 |
-| static files over HTTP/2, 1,024 connections | 45,601 requests/s | 64 of 71 |
+| baseline | 4,292,776 requests/s | 1 of 172 |
+| async | 3,004,391 requests/s | 1 of 164 |
+| connections-1m | 27.7 µs of CPU per request | 4 of 71 |
+| baseline over HTTP/3 | 6,504,743 requests/s | 5 of 38 |
+| json, any shape | 373,978 requests/s | 6 of 38 |
+| baseline over HTTP/2, 256 connections | 14,860,994 requests/s | 7 of 73 |
+| static files over HTTP/3 | 750,108 requests/s | 7 of 37 |
+| 8gbit | 45.8 µs of CPU per request | 17 of 160 |
+| static files over TLS | 847,272 requests/s | 18 of 102 |
+| static files over HTTP/2, 1,024 connections | 768,813 requests/s | 20 of 71 |
 
-Two things have changed since and have not been measured there again: how static files are answered
-(14, below), and `json`, which used `akhal.Document` and now uses `std.json.Value`, as the review asked.
+Two things changed after the first run: how static files are answered (14, below), and `json`, which
+used `akhal.Document` and now uses `std.json.Value`, as the review asked. That cost it a quarter of its
+speed, 502,119 requests/s before, and four places.
 
-The protocol suites, run locally through HttpArena's own `spec.sh`:
+The protocol suites, from the same run:
 
 | Suite | Result |
 |---|---|
 | Http11Probe | 170 of 170 |
 | h2spec 2.6.0 | 144 of 145 |
 | autobahn-testsuite 25.10.1 | 244 of 244 |
-| h3spec 0.1.15, run by itself | 76 of 81 |
+| h3spec 0.1.15 | 76 of 81 |
 
 Its resilience suite, forty-three attacks in a four-gigabyte box: 39 of 43, nothing killed for
 memory and nothing crashed. Eight are `degraded`, where the liveness request does not get in while
@@ -162,13 +166,21 @@ Akhal's 1.89 KB.
     looked its file up by path, and 64 processes held each other up over the same directory entries.
     Files are kept open now and asked after by descriptor, once for all requests that arrived together.
     With six workers an answer went from 18.6 µs to 6.9 µs. Over HTTP/2, header fields that answers
-    repeat take a byte each: 59 bytes for a small answer became 23.
+    repeat take a byte each: 59 bytes for a small answer became 23. The second run measured both:
+
+    | requests/s | First run | Second run |
+    |---|---:|---:|
+    | static files over HTTP/2, 1,024 connections | 45,601 (64 of 71) | 768,813 (20 of 71) |
+    | static files over TLS | 48,188 (91 of 102) | 847,272 (18 of 102) |
+    | baseline over HTTP/2, 256 connections | 12,880,179 (12 of 73) | 14,860,994 (7 of 73) |
 
 ## Next
 
 - **HttpArena**: the entry is proposed as
   [a pull request](https://github.com/http-arena/HttpArena/pull/2230). A new framework enters as
   `experimental`, which the leaderboard hides by default.
+- **Static files over HTTP/2** at half the speed of the leaders, which pass 1.5 million requests/s on the
+  same 64 cores.
 - **Memory per held connection**, 1.89 KB against 1.55 KB for the least.
 - **Request bodies read as they arrive**, for uploads larger than memory.
 - **Streaming gRPC calls**, and messages from one WebSocket to another.

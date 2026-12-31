@@ -26,7 +26,7 @@ of a fork. It is `frameworks/akhal/` there, and a copy of this directory without
 | Http11Probe | 170 of 170 |
 | h2spec 2.6.0 | 144 of 145 |
 | autobahn-testsuite 25.10.1 | 244 of 244 |
-| h3spec 0.1.15, run by itself | 76 of 81 |
+| h3spec 0.1.15 | 76 of 81 |
 | `resilience.sh`, before HTTP/3 was added | 39 of 43, nothing killed for memory and nothing crashed |
 
 The board's own numbers are in [the roadmap](../docs/ROADMAP.md).
